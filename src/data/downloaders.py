@@ -37,11 +37,15 @@ PathLike = Union[str, Path]
 # 官方数据源端点
 ZENODO_API_TEMPLATE = "https://zenodo.org/api/records/{record_id}"
 IZA_CIF_URL_TEMPLATE = "https://europe.iza-structure.org/IZA-SC/cif/{code}.cif"
-OSDB_GITHUB_ZIP_URL = "https://github.com/learningmatter-mit/Zeolite-OSDA-Dataset/archive/refs/heads/main.zip"
+# MIT OSDB (Schwalbe-Koda Science 2021) 原始库托管于 MDF DOI 10.18126/c5z9-zej7；
+# Zenodo 15657107 提供涵盖 214 种 IZA 拓扑的公开直链分子筛-OSDA 结合能完整数据库与 MoLeR 扩展集
+OSDB_MDF_DOI = "10.18126/c5z9-zej7"
+OSDB_PORTAL_URL = "https://zeodb.mit.edu/index"
 ZENODO_EXTENDED_RECORD_ID = "15657107"
+ZEOBIND_GITHUB_URL = "https://github.com/learningmatter-mit/zeobind"
 
 DEFAULT_IZA_CODES: Tuple[str, ...] = (
-    "CHA", "AEI", "MFI", "BEA", "FAU", "LTA",
+    "CHA", "AEI", "MFI", "BEC", "FAU", "LTA",
     "MOR", "FER", "STT", "AFX", "ERI", "LEV",
     "DDR", "RTH", "GME", "KFI", "SAV", "SFW",
 )
@@ -229,17 +233,19 @@ def download_iza_cifs(
     results: Dict[str, Path] = {}
 
     for code in codes:
-        code_upper = code.strip().upper()
-        dst = out_dir / f"{code_upper}.cif"
+        code_upper = code.strip().upper().lstrip("*-")
+        # IZA 数据库中 *BEA 为无序混晶族，无单独 BEA.cif，自动映射至其有序多晶型 BEC.cif
+        fetch_code = "BEC" if code_upper == "BEA" else code_upper
+        dst = out_dir / f"{fetch_code}.cif"
         if dst.exists() and dst.stat().st_size > 100:
-            results[code_upper] = dst
+            results[fetch_code] = dst
             continue
-        url = IZA_CIF_URL_TEMPLATE.format(code=code_upper)
+        url = IZA_CIF_URL_TEMPLATE.format(code=fetch_code)
         try:
             download_file_resumable(url, dst, timeout=timeout, max_retries=2)
-            results[code_upper] = dst
+            results[fetch_code] = dst
         except Exception as exc:
-            print(f"[downloaders] 警告：IZA CIF {code_upper} 下载失败 ({exc})")
+            print(f"[downloaders] 警告：IZA CIF {fetch_code} 下载失败 ({exc})")
     return results
 
 
@@ -292,7 +298,7 @@ def prepare_osdb_dataset(
     smoke_size: int = 500,
     seed: int = 42,
 ) -> Path:
-    """准备 OSDB 分子筛-OSDA 原始数据集（优先云盘复用，支持在线拉取或离线 smoke 生成）。"""
+    """准备 OSDB / 扩展分子筛-OSDA 原始数据集（优先云盘复用，full 模式自动从 Zenodo 15657107 拉取）。"""
     target_dir = Path(raw_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -301,13 +307,15 @@ def prepare_osdb_dataset(
         extract_archive(existing_archive, target_dir)
         return target_dir
 
-    # 检查目录内是否已有解压或上传的数据文件
+    # 检查目录内是否已有真实解压或上传的数据文件（full 模式严格排除 offline_smoke_osdb 合成目录）
     ready_files = [
         p for p in target_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in {".json", ".jsonl", ".csv", ".parquet", ".cif"}
+        if p.is_file()
+        and p.suffix.lower() in {".json", ".jsonl", ".csv", ".parquet", ".cif"}
+        and ("offline_smoke_osdb" not in p.parts)
     ]
     if ready_files:
-        print(f"[downloaders] 检测到本地/云盘已存在 OSDB 数据 ({len(ready_files)} 个文件): {target_dir}")
+        print(f"[downloaders] 检测到本地/云盘已存在真实 OSDB 数据 ({len(ready_files)} 个文件): {target_dir}")
         return target_dir
 
     local_archives = [
@@ -319,20 +327,37 @@ def prepare_osdb_dataset(
             extract_archive(arc, target_dir)
         return target_dir
 
-    if zenodo_record_id:
-        download_zenodo_record(zenodo_record_id, target_dir, verify_md5=True, extract_archives=True)
+    # smoke 模式若未预先放置真实数据，直接快速生成/复用物理微型验证集（免等待数 GB 下载）
+    if fallback_offline_smoke and not zenodo_record_id and not download_url:
+        smoke_dir = target_dir / "offline_smoke_osdb"
+        smoke_manifest = smoke_dir / "manifest.jsonl"
+        if smoke_manifest.exists() and count_file_lines(smoke_manifest) >= smoke_size:
+            print(f"[downloaders] 复用已有 smoke 物理微型验证集: {smoke_manifest}")
+            return smoke_dir
+        print("[downloaders] smoke 预演模式且云盘尚未放置全量 OSDB，生成物理微型离线验证集...")
+        return generate_offline_smoke_dataset(smoke_dir, num_samples=smoke_size, seed=seed)
+
+    # full 模式（或显式指定来源）：优先直链 / Zenodo 15657107 自动下载并 MD5 校验
+    if download_url:
+        zip_path = download_file_resumable(download_url, target_dir / "osdb_archive.zip")
+        extract_archive(zip_path, target_dir)
         return target_dir
 
-    url = download_url or OSDB_GITHUB_ZIP_URL
+    rec_id = zenodo_record_id or ZENODO_EXTENDED_RECORD_ID
     try:
-        zip_path = download_file_resumable(url, target_dir / "osdb_archive.zip")
-        extract_archive(zip_path, target_dir)
+        print(f"[downloaders] 正在从 Zenodo 记录 {rec_id} 自动拉取真实分子筛-OSDA 结合能数据库...")
+        download_zenodo_record(rec_id, target_dir, verify_md5=True, extract_archives=True)
         return target_dir
     except Exception as exc:
         if fallback_offline_smoke:
-            print(f"[downloaders] 在线下载不可用 ({exc})，生成物理微型离线 smoke 验证集...")
+            print(f"[downloaders] 在线下载不可用 ({exc})，回退生成物理微型离线 smoke 验证集...")
             return generate_offline_smoke_dataset(target_dir / "offline_smoke_osdb", num_samples=smoke_size, seed=seed)
-        raise
+        raise RuntimeError(
+            f"未能自动下载真实 OSDB 数据集 ({exc})。\n"
+            f"请手动下载并上传至云盘 {target_dir}：\n"
+            f"  1) Zenodo 15657107 公开直链库: https://zenodo.org/records/{ZENODO_EXTENDED_RECORD_ID}\n"
+            f"  2) MIT OSDB (Science 2021): {OSDB_PORTAL_URL} 或 Materials Data Facility DOI {OSDB_MDF_DOI}"
+        ) from exc
 
 
 def prepare_zeobind_library(
@@ -344,17 +369,28 @@ def prepare_zeobind_library(
     fallback_offline_smoke: bool = False,
     smoke_size: int = 2000,
 ) -> Path:
-    """准备 ZeoBind 230 万虚拟季铵盐分子库并校验文件行数。"""
+    """准备 ZeoBind 230 万虚拟季铵盐分子库并校验文件行数（full 模式严禁误用 smoke 合成文件）。"""
     target_dir = Path(raw_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+
+    def _is_smoke_file(p: Path) -> bool:
+        return "smoke" in p.name.lower()
 
     candidate: Optional[Path] = None
     if existing_file is not None and Path(existing_file).exists():
         candidate = Path(existing_file)
     else:
         for ext in ("*.parquet", "*.csv", "*.smi", "*.txt", "*.csv.gz", "*.smi.gz"):
-            found = sorted(target_dir.glob(ext))
-            if found:
+            found = [
+                p for p in sorted(target_dir.glob(ext))
+                if fallback_offline_smoke or (not _is_smoke_file(p))
+            ]
+            # 若存在非 smoke 真实库，始终优先选真实库
+            real_found = [p for p in found if not _is_smoke_file(p)]
+            if real_found:
+                candidate = real_found[0]
+                break
+            if found and fallback_offline_smoke:
                 candidate = found[0]
                 break
 
@@ -366,7 +402,10 @@ def prepare_zeobind_library(
         if archives:
             extract_archive(archives[0], target_dir)
             for ext in ("*.parquet", "*.csv", "*.smi", "*.txt"):
-                found = sorted(target_dir.rglob(ext))
+                found = [
+                    p for p in sorted(target_dir.rglob(ext))
+                    if fallback_offline_smoke or (not _is_smoke_file(p))
+                ]
                 if found:
                     candidate = found[0]
                     break
@@ -382,13 +421,14 @@ def prepare_zeobind_library(
 
     if candidate is None:
         if fallback_offline_smoke:
-            print("[downloaders] 未检测到在线 ZeoBind 库，生成微型离线虚拟季铵盐库用于 smoke 验证...")
+            print("[downloaders] smoke 模式且云盘尚未上传 230 万 ZeoBind 库，生成微型离线虚拟季铵盐库...")
             return generate_offline_zeobind_smoke_smiles(
                 target_dir / "zeobind_smoke.csv", num_molecules=smoke_size
             )
         raise FileNotFoundError(
-            f"未在 {target_dir} 找到 ZeoBind 230 万分子库文件。请将其上传至云盘 raw_data/zeobind_2m/ "
-            "或提供 download_url / zenodo_record_id。"
+            f"未在 {target_dir} 找到真实的 ZeoBind 230 万虚拟季铵盐分子库文件。\n"
+            f"该数据集官方托管于 Materials Data Facility (MDF)，请参照 {ZEOBIND_GITHUB_URL} "
+            f"下载分子库（.parquet/.csv/.smi）后上传至云盘目录 raw_data/zeobind_2m/。"
         )
 
     if candidate.suffix.lower() in {".csv", ".smi", ".txt", ".gz"}:
