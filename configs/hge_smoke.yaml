@@ -58,9 +58,9 @@ loss:
 overfit_sanity:
   enabled: true
   num_samples: 64
-  steps: 120
+  steps: 220
   batch_size: 32
-  lr: 1.0e-3
+  lr: 1.5e-3
   weight_decay: 0.0
   dropout: 0.0
   target_mae_osda: 0.50

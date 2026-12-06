@@ -54,17 +54,44 @@ def _params_from_cell(cell: np.ndarray) -> Tuple[float, float, float, float, flo
     return a, b, c, alpha, beta, gamma
 
 
+def _deduplicate_periodic_atoms(
+    z: np.ndarray, pos: np.ndarray, cell: np.ndarray, tol_angstrom: float = 0.35
+) -> Tuple[np.ndarray, np.ndarray]:
+    """剔除周期边界对称展开可能产生的重合冗余原子（防止 CIF 出现 Occupancy=2.0）。"""
+    n = int(len(z))
+    if n <= 1:
+        return z, pos
+    inv_cell = np.linalg.inv(cell)
+    frac = (pos @ inv_cell) % 1.0
+    keep = np.ones(n, dtype=bool)
+    tol2 = float(tol_angstrom) ** 2
+    for i in range(n):
+        if not keep[i]:
+            continue
+        rem = np.flatnonzero(keep[i + 1 :]) + (i + 1)
+        if rem.size == 0:
+            break
+        df = frac[rem] - frac[i]
+        df -= np.round(df)
+        cart = df @ cell
+        d2 = np.sum(cart * cart, axis=-1)
+        dup = rem[d2 < tol2]
+        if dup.size > 0:
+            keep[dup] = False
+    return z[keep], pos[keep]
+
+
 def _read_cif_basic(cif_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """读取分子筛骨架 CIF（优先 pymatgen，次选 ASE，兜底内置 P1 CIF 解析）。"""
+    """读取分子筛骨架 CIF（优先 pymatgen，次选 ASE，兜底内置 P1 CIF 解析，并自动去重对称重合位点）。"""
     try:
         from pymatgen.core import Structure
 
         s = Structure.from_file(str(cif_path))
-        return (
-            np.asarray(s.atomic_numbers, dtype=np.int64),
-            np.asarray(s.cart_coords, dtype=np.float64),
-            np.asarray(s.lattice.matrix, dtype=np.float64),
-        )
+        z = np.asarray(s.atomic_numbers, dtype=np.int64)
+        pos = np.asarray(s.cart_coords, dtype=np.float64)
+        cell = np.asarray(s.lattice.matrix, dtype=np.float64)
+        z, pos = _deduplicate_periodic_atoms(z, pos, cell)
+        return z, pos, cell
     except Exception:
         pass
 
@@ -72,11 +99,11 @@ def _read_cif_basic(cif_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]
         from ase.io import read as ase_read
 
         atoms = ase_read(str(cif_path))
-        return (
-            np.asarray(atoms.get_atomic_numbers(), dtype=np.int64),
-            np.asarray(atoms.get_positions(), dtype=np.float64),
-            np.asarray(atoms.get_cell().array, dtype=np.float64),
-        )
+        z = np.asarray(atoms.get_atomic_numbers(), dtype=np.int64)
+        pos = np.asarray(atoms.get_positions(), dtype=np.float64)
+        cell = np.asarray(atoms.get_cell().array, dtype=np.float64)
+        z, pos = _deduplicate_periodic_atoms(z, pos, cell)
+        return z, pos, cell
     except Exception:
         pass
 
@@ -141,7 +168,8 @@ def write_p1_cif(
     cell: np.ndarray,
     title: str = "zeohge_complex",
 ) -> Path:
-    """将复合物单胞原子坐标以标准 P1 CIF 格式原子写入磁盘。"""
+    """将复合物单胞原子坐标以标准 P1 CIF 格式原子写入磁盘（含标准对称操作表与重合位点去重）。"""
+    z, pos = _deduplicate_periodic_atoms(z, pos, cell, tol_angstrom=0.25)
     a, b, c, alpha, beta, gamma = _params_from_cell(cell)
     inv_cell = np.linalg.inv(cell)
     frac = (pos @ inv_cell) % 1.0
@@ -156,6 +184,10 @@ def write_p1_cif(
         f"_cell_angle_beta   {beta:.4f}",
         f"_cell_angle_gamma   {gamma:.4f}",
         "_symmetry_Int_Tables_number   1",
+        "loop_",
+        " _symmetry_equiv_pos_site_id",
+        " _symmetry_equiv_pos_as_xyz",
+        "  1  'x, y, z'",
         "loop_",
         " _atom_site_label",
         " _atom_site_type_symbol",

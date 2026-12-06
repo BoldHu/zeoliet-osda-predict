@@ -735,7 +735,7 @@ def load_structure_arrays(
             np.asarray(struct.cart_coords, dtype=np.float64),
             np.asarray(struct.lattice.matrix, dtype=np.float64),
         )
-    except ImportError:
+    except Exception:
         pass
 
     try:
@@ -752,7 +752,7 @@ def load_structure_arrays(
             np.asarray(atoms.get_positions(), dtype=np.float64),
             np.asarray(atoms.get_cell().array, dtype=np.float64),
         )
-    except ImportError:
+    except Exception:
         pass
 
     raw_text = cif_path.read_text(encoding="utf-8") if cif_path is not None else (cif_text or "")

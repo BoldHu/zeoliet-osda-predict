@@ -332,7 +332,7 @@ def overfit_sanity_check(
         model.parameters(), lr=float(lr), betas=(0.9, 0.98), weight_decay=0.0
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, int(steps)), eta_min=float(lr) * 0.20
+        optimizer, T_max=max(1, int(steps)), eta_min=float(lr) * 0.05
     )
 
     loss_curve: List[float] = []
@@ -353,7 +353,7 @@ def overfit_sanity_check(
             loss_dict = criterion(out["y_osda"], batch.y_osda, out["y_si"], batch.y_si)
             loss = loss_dict["loss"]
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             scheduler.step()
             loss_curve.append(float(loss.item()))
