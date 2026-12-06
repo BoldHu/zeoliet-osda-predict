@@ -9,6 +9,9 @@
 #   5. 将 gulp 二进制与完整 Libraries/ 目录（含 dreiding.lib）备份至云盘 tools/gulp_compiled/
 # ==============================================================================
 set -euo pipefail
+trap 'echo "[GULP-Build][ERROR] 第 ${LINENO} 行执行失败 (exit=$?): ${BASH_COMMAND}" >&2' ERR
+
+NPROC="$(nproc 2>/dev/null || echo 2)"
 
 FORCE_REBUILD=0
 for arg in "$@"; do
@@ -81,23 +84,22 @@ if [ "${GFORTRAN_MAJOR}" -ge 10 ]; then
     python3 - <<PY
 from pathlib import Path
 
-for fname in ["mkgulp", "getmachine"]:
-    p = Path("${SRC_DIR}") / fname
-    if not p.exists():
+for p in sorted(Path("${SRC_DIR}").glob("mkgulp*")) + [Path("${SRC_DIR}") / "getmachine"]:
+    if not p.exists() or not p.is_file():
         continue
     txt = p.read_text(encoding="utf-8", errors="ignore")
     if "-fallow-argument-mismatch" not in txt:
-        # 在 gfortran 编译标志位置补充 -fallow-argument-mismatch
         txt = txt.replace("-ffixed-line-length-none", "-ffixed-line-length-none -fallow-argument-mismatch")
         txt = txt.replace("F90=gfortran", "F90='gfortran -fallow-argument-mismatch'")
         txt = txt.replace("FC=gfortran", "FC='gfortran -fallow-argument-mismatch'")
+        txt = txt.replace("gfortran -O", "gfortran -fallow-argument-mismatch -O")
         p.write_text(txt, encoding="utf-8")
 PY
 fi
 
 # 4. 执行 ./mkgulp 编译串行版可执行文件（结合 Python ProcessPoolExecutor 实现高吞吐并行）
-echo "[GULP-Build] 正在执行 ./mkgulp 编译（通常耗时 2~5 分钟）..."
-./mkgulp -c gfortran || ./mkgulp
+echo "[GULP-Build] 正在执行 ./mkgulp 编译（并行核心数 ${NPROC}，通常耗时 1~3 分钟）..."
+./mkgulp -j "${NPROC}" || ./mkgulp || ./mkgulp -c gfortran
 
 GULP_BIN_BUILT="$(find "${SRC_DIR}" -maxdepth 3 -type f -name 'gulp' -perm /111 | head -n 1)"
 if [ -z "${GULP_BIN_BUILT}" ] && [ -f "${SRC_DIR}/gulp" ]; then
