@@ -246,9 +246,17 @@ PY
 echo "[VOID-Build] 执行隔离环境自检..."
 "${ENV_PREFIX}/bin/python" - <<'PY'
 import sys, shutil
+from importlib import metadata
 import numpy, scipy, networkx, pymatgen, ase
+import pymatgen.core as pmg_core
+
+try:
+    pmg_ver = getattr(pmg_core, "__version__", None) or metadata.version("pymatgen")
+except Exception:
+    pmg_ver = "installed"
+
 print("[VOID-Build] Python:", sys.version.split()[0])
-print("[VOID-Build] numpy/pymatgen/networkx:", numpy.__version__, pymatgen.__version__, networkx.__version__)
+print("[VOID-Build] numpy/pymatgen/networkx:", numpy.__version__, pmg_ver, networkx.__version__)
 print("[VOID-Build] Zeo++ network:", shutil.which("network"))
 assert shutil.which("network") is not None, "未找到 Zeo++ network 可执行文件！"
 try:
