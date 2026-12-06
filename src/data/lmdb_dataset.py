@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pickle
 import sqlite3
+import threading
 import zlib
 from collections import defaultdict
 from pathlib import Path
@@ -298,6 +300,7 @@ def write_single_lmdb(
     if _has_lmdb():
         import lmdb
 
+        _force_close_readonly_lmdb(dst)
         env = lmdb.open(
             str(dst),
             map_size=int(map_size_gb * (1024 ** 3)),
@@ -369,6 +372,7 @@ def write_multi_pose_lmdb(
     if _has_lmdb():
         import lmdb
 
+        _force_close_readonly_lmdb(dst)
         env = lmdb.open(
             str(dst),
             map_size=int(map_size_gb * (1024 ** 3)),
@@ -408,34 +412,96 @@ def write_multi_pose_lmdb(
     return dst
 
 
+# 进程内按 (pid, 规范化路径) 复用的只读 LMDB 句柄池（兼容 py-lmdb 3.0 禁止同进程重复打开限制）
+_LMDB_POOL_LOCK = threading.Lock()
+_LMDB_READONLY_POOL: Dict[Tuple[int, str], List[Any]] = {}
+
+
+def _lmdb_pool_key(store_path: Path, pid: Optional[int] = None) -> Tuple[int, str]:
+    cur_pid = os.getpid() if pid is None else int(pid)
+    return (cur_pid, str(store_path.resolve()))
+
+
+def _acquire_readonly_lmdb(store_path: Path) -> Any:
+    import lmdb
+
+    key = _lmdb_pool_key(store_path)
+    with _LMDB_POOL_LOCK:
+        entry = _LMDB_READONLY_POOL.get(key)
+        if entry is not None:
+            entry[1] += 1
+            return entry[0]
+        env = lmdb.open(
+            str(store_path),
+            subdir=store_path.is_dir(),
+            readonly=True,
+            lock=False,
+            readahead=False,
+            meminit=False,
+            max_readers=512,
+        )
+        _LMDB_READONLY_POOL[key] = [env, 1]
+        return env
+
+
+def _release_readonly_lmdb(store_path: Path, opened_pid: Optional[int]) -> None:
+    if opened_pid is None or opened_pid != os.getpid():
+        return
+    key = _lmdb_pool_key(store_path, pid=opened_pid)
+    with _LMDB_POOL_LOCK:
+        entry = _LMDB_READONLY_POOL.get(key)
+        if entry is None:
+            return
+        entry[1] -= 1
+        if entry[1] <= 0:
+            _LMDB_READONLY_POOL.pop(key, None)
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
+
+def _force_close_readonly_lmdb(store_path: Path) -> None:
+    """在重写/覆盖同一路径 LMDB 前强制关闭当前进程已缓存的只读句柄。"""
+    key = _lmdb_pool_key(store_path)
+    with _LMDB_POOL_LOCK:
+        entry = _LMDB_READONLY_POOL.pop(key, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
+
 class _KVReader:
-    """多进程安全的惰性只读 LMDB / SQLite 键值读取器。"""
+    """多进程与 py-lmdb 3.0 安全的惰性只读 LMDB / SQLite 键值读取器。"""
 
     def __init__(self, store_path: PathLike) -> None:
         self.store_path = Path(store_path)
         self._lmdb_env: Any = None
         self._sqlite_conn: Optional[sqlite3.Connection] = None
+        self._opened_pid: Optional[int] = None
         self._is_sqlite = (self.store_path / "fallback_store.sqlite").exists()
 
     def _ensure_open(self) -> None:
+        cur_pid = os.getpid()
+        if self._opened_pid is not None and self._opened_pid != cur_pid:
+            # DataLoader fork 子进程不继承父进程句柄，按子进程 PID 独立打开
+            self._lmdb_env = None
+            self._sqlite_conn = None
+            self._opened_pid = None
+
         if self._is_sqlite:
             if self._sqlite_conn is None:
                 self._sqlite_conn = sqlite3.connect(
                     str(self.store_path / "fallback_store.sqlite"),
                     check_same_thread=False,
                 )
+                self._opened_pid = cur_pid
         else:
             if self._lmdb_env is None:
-                import lmdb
-
-                self._lmdb_env = lmdb.open(
-                    str(self.store_path),
-                    subdir=self.store_path.is_dir(),
-                    readonly=True,
-                    lock=False,
-                    readahead=False,
-                    meminit=False,
-                )
+                self._lmdb_env = _acquire_readonly_lmdb(self.store_path)
+                self._opened_pid = cur_pid
 
     def get(self, key: str) -> Any:
         self._ensure_open()
@@ -454,11 +520,21 @@ class _KVReader:
 
     def close(self) -> None:
         if self._lmdb_env is not None:
-            self._lmdb_env.close()
+            _release_readonly_lmdb(self.store_path, self._opened_pid)
             self._lmdb_env = None
         if self._sqlite_conn is not None:
-            self._sqlite_conn.close()
+            try:
+                self._sqlite_conn.close()
+            except Exception:
+                pass
             self._sqlite_conn = None
+        self._opened_pid = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __getstate__(self) -> Dict[str, Any]:
         # 支持多进程 DataLoader 跨进程 pickle，子进程按需重新打开句柄
@@ -469,6 +545,7 @@ class _KVReader:
         self._is_sqlite = state["_is_sqlite"]
         self._lmdb_env = None
         self._sqlite_conn = None
+        self._opened_pid = None
 
 
 # ==============================================================================
@@ -488,6 +565,7 @@ class SingleConformerLMDBDataset(Dataset):
     ) -> None:
         self.reader = _KVReader(lmdb_path)
         self.meta = self.reader.get("__meta__")
+        self.reader.close()
         total = int(self.meta["num_samples"])
         self.indices = [int(i) for i in indices] if indices is not None else list(range(total))
         self.perturber = perturber
@@ -535,6 +613,7 @@ class MultiConformerSetLMDBDataset(Dataset):
     ) -> None:
         self.reader = _KVReader(lmdb_path)
         self.meta = self.reader.get("__meta__")
+        self.reader.close()
         self.fmt = str(self.meta.get("format", "zeohge_single_v1"))
         self.k_poses = int(k_poses)
         self.k_min = int(k_min_subsample) if k_min_subsample is not None else self.k_poses
