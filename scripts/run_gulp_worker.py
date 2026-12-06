@@ -140,19 +140,41 @@ def generate_dreiding_gin(
     z: np.ndarray,
     pos: np.ndarray,
     cell: Optional[np.ndarray],
-    opt_keywords: Sequence[str] = ("opti", "conp", "prop"),
-    charge_method: str = "qeq",
+    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
     output_cif_name: Optional[str] = None,
 ) -> str:
-    """生成标准 GULP 6.2 Dreiding 力场结构弛豫输入文件 (.gin)。"""
+    """生成标准 GULP 6.2 Dreiding 力场结构弛豫输入文件 (.gin)。
+
+    注意：GULP 6.2 的 dreiding.lib 启用分子力学 1-2/1-3 库仑排除（molmec），
+    与动态 qeq 互斥（GULP 会报错 QEq keyword cannot be used with Coulomb subtraction）；
+    因此与 MIT OSDB 协议一致，纯硅分子筛-OSDA 体系默认采用 Dreiding + molmec + noelectrostatics。
+    """
     is_periodic = cell is not None
-    kw = list(opt_keywords) if is_periodic else [k for k in opt_keywords if k not in ("conp", "conv")]
+    kw = [str(k).lower() for k in opt_keywords]
+    if not is_periodic:
+        kw = [k for k in kw if k not in ("conp", "conv", "prop")]
     if not kw:
-        kw = ["opti", "prop"]
-    if charge_method and charge_method.lower() not in [k.lower() for k in kw]:
-        kw.append(charge_method.lower())
+        kw = ["opti", "molmec"]
+    if "opti" not in kw and "single" not in kw:
+        kw.insert(0, "opti")
+
+    lib_stem = force_field_lib.replace(".lib", "")
+    is_dreiding = "dreiding" in lib_stem.lower()
+    cm = (charge_method or "").strip().lower()
+
+    # 防御性清洗：dreiding / molmec 模式下严禁同时传入 qeq，自动切换为 noelectrostatics
+    if is_dreiding or ("molmec" in kw) or ("molq" in kw):
+        kw = [k for k in kw if k != "qeq"]
+        if cm == "qeq" or not cm:
+            cm = "noelectrostatics"
+        if "molmec" not in kw:
+            kw.append("molmec")
+
+    if cm and cm not in kw:
+        kw.append(cm)
 
     lines: List[str] = [
         " ".join(kw),
@@ -199,11 +221,12 @@ def parse_gulp_got_energy(got_text: str) -> Tuple[Optional[float], bool, str]:
         err_msg = err_m.group(0).strip() if err_m else "GULP reported ERROR"
         return None, False, err_msg
 
-    # 按优先顺序匹配最终弛豫能量或总晶格能（兼容 eV 与 kJ/mol 输出）
+    # 按优先顺序匹配最终弛豫能量或总晶格能（兼容周期晶胞与气相分子的 eV / kJ/mol 输出）
     patterns = [
         r"Final\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
         r"Final\s+enthalpy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
         r"Total\s+lattice\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
+        r"Total\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
     ]
     for pat in patterns:
         matches = re.findall(pat, got_text, flags=re.I)
@@ -226,89 +249,98 @@ def run_native_gulp_relaxation(
     work_dir: Path,
     job_name: str,
     timeout_sec: int = 240,
-    opt_keywords: Sequence[str] = ("opti", "conp", "prop"),
-    charge_method: str = "qeq",
+    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
     save_relaxed_cif: bool = False,
 ) -> Dict[str, Any]:
-    """原生 GULP 6.2 .gin/.got 子进程弛豫驱动（强制 timeout 超时熔断）。"""
+    """原生 GULP 6.2 .gin/.got 子进程弛豫驱动（强制 timeout 超时熔断，conp 异常时自动回退 conv）。"""
     work_dir.mkdir(parents=True, exist_ok=True)
     gin_path = work_dir / f"{job_name}.gin"
     got_path = work_dir / f"{job_name}.got"
     cif_name = f"{job_name}_relaxed.cif" if (save_relaxed_cif and cell is not None) else None
 
-    gin_text = generate_dreiding_gin(
-        z=z,
-        pos=pos,
-        cell=cell,
-        opt_keywords=opt_keywords,
-        charge_method=charge_method,
-        force_field_lib=force_field_lib,
-        max_cycles=max_cycles,
-        output_cif_name=cif_name,
-    )
-    gin_path.write_text(gin_text, encoding="utf-8")
-
     env = os.environ.copy()
     if gulp_lib is not None:
         env["GULP_LIB"] = str(gulp_lib)
 
+    # 若周期弛豫在 conp 下因初始晶胞应力过大失败，自动尝试定容 conv 弛豫一次
+    kw_attempts: List[Sequence[str]] = [tuple(opt_keywords)]
+    if cell is not None and any(str(k).lower() == "conp" for k in opt_keywords):
+        conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in opt_keywords)
+        kw_attempts.append(conv_kw)
+
     t0 = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            [str(gulp_bin)],
-            input=gin_text,
-            capture_output=True,
-            text=True,
-            cwd=str(work_dir),
-            env=env,
-            timeout=int(timeout_sec),
+    last_diag = "unknown_error"
+    for attempt_kw in kw_attempts:
+        rem = max(0.5, float(timeout_sec) - (time.perf_counter() - t0))
+        gin_text = generate_dreiding_gin(
+            z=z,
+            pos=pos,
+            cell=cell,
+            opt_keywords=attempt_kw,
+            charge_method=charge_method,
+            force_field_lib=force_field_lib,
+            max_cycles=max_cycles,
+            output_cif_name=cif_name,
         )
-        got_text = proc.stdout or ""
-        got_path.write_text(got_text, encoding="utf-8")
-        elapsed = time.perf_counter() - t0
-    except subprocess.TimeoutExpired:
-        return {
-            "status": "timeout",
-            "energy_kj": math.nan,
-            "converged": False,
-            "elapsed_sec": round(time.perf_counter() - t0, 3),
-            "relaxed_cif": "",
-            "error": f"timeout_exceeded_{timeout_sec}s",
-        }
-    except Exception as exc:
-        return {
-            "status": "failed",
-            "energy_kj": math.nan,
-            "converged": False,
-            "elapsed_sec": round(time.perf_counter() - t0, 3),
-            "relaxed_cif": "",
-            "error": f"{type(exc).__name__}: {exc}",
-        }
+        gin_path.write_text(gin_text, encoding="utf-8")
 
-    energy_kj, converged, diag = parse_gulp_got_energy(got_text)
-    if energy_kj is None or not math.isfinite(energy_kj):
-        return {
-            "status": "failed",
-            "energy_kj": math.nan,
-            "converged": False,
-            "elapsed_sec": round(elapsed, 3),
-            "relaxed_cif": "",
-            "error": diag,
-        }
+        try:
+            proc = subprocess.run(
+                [str(gulp_bin)],
+                input=gin_text,
+                capture_output=True,
+                text=True,
+                cwd=str(work_dir),
+                env=env,
+                timeout=rem,
+            )
+            got_text = proc.stdout or ""
+            got_path.write_text(got_text, encoding="utf-8")
+            elapsed = time.perf_counter() - t0
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "timeout",
+                "energy_kj": math.nan,
+                "converged": False,
+                "elapsed_sec": round(time.perf_counter() - t0, 3),
+                "relaxed_cif": "",
+                "error": f"timeout_exceeded_{timeout_sec}s",
+            }
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "energy_kj": math.nan,
+                "converged": False,
+                "elapsed_sec": round(time.perf_counter() - t0, 3),
+                "relaxed_cif": "",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
-    relaxed_cif_path = ""
-    if cif_name and (work_dir / cif_name).exists():
-        relaxed_cif_path = str((work_dir / cif_name).resolve())
+        energy_kj, converged, diag = parse_gulp_got_energy(got_text)
+        if energy_kj is not None and math.isfinite(energy_kj):
+            relaxed_cif_path = ""
+            if cif_name and (work_dir / cif_name).exists():
+                relaxed_cif_path = str((work_dir / cif_name).resolve())
+            return {
+                "status": "ok",
+                "energy_kj": float(energy_kj),
+                "converged": bool(converged),
+                "elapsed_sec": round(elapsed, 3),
+                "relaxed_cif": relaxed_cif_path,
+                "error": "" if converged else diag,
+            }
+        last_diag = diag
 
     return {
-        "status": "ok",
-        "energy_kj": float(energy_kj),
-        "converged": bool(converged),
-        "elapsed_sec": round(elapsed, 3),
-        "relaxed_cif": relaxed_cif_path,
-        "error": "" if converged else diag,
+        "status": "failed",
+        "energy_kj": math.nan,
+        "converged": False,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "relaxed_cif": "",
+        "error": last_diag,
     }
 
 
@@ -394,8 +426,8 @@ def verify_single_complex_task(
     gulp_lib: Optional[Path],
     work_root: Path,
     timeout_sec: int = 240,
-    opt_keywords: Sequence[str] = ("opti", "conp", "prop"),
-    charge_method: str = "qeq",
+    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
 ) -> Dict[str, Any]:
@@ -481,7 +513,7 @@ def verify_single_complex_task(
             work_dir=job_dir,
             job_name="osda_gas",
             timeout_sec=rem_timeout,
-            opt_keywords=("opti", "prop"),
+            opt_keywords=("opti", "molmec"),
             charge_method=charge_method,
             force_field_lib=force_field_lib,
             max_cycles=max_cycles,
@@ -524,8 +556,8 @@ def compute_or_load_empty_zeolite_energies(
     cache_json_path: Path,
     work_root: Path,
     timeout_sec: int = 240,
-    opt_keywords: Sequence[str] = ("opti", "conp", "prop"),
-    charge_method: str = "qeq",
+    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
 ) -> Dict[str, float]:
@@ -595,8 +627,8 @@ def run_gulp_batch(
     timeout_sec: int = 240,
     num_workers: int = 4,
     resume: bool = True,
-    opt_keywords: Sequence[str] = ("opti", "conp", "prop"),
-    charge_method: str = "qeq",
+    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
 ) -> List[Dict[str, Any]]:
