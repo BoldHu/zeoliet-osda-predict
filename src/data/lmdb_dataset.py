@@ -1,0 +1,755 @@
+"""高吞吐 LMDB 单构象与多构象集合数据集、批整理器（Collate）与物理刚体姿态微扰器。
+
+核心功能：
+1. 紧凑 zlib + pickle 二进制序列化写入/读取 LMDB（支持多 worker DataLoader 无锁高并发）。
+2. RigidBodyPosePerturber：在分子筛孔腔内对每个独立客体分子施加物理刚体旋转与平移
+   （默认 Δt ~ U(-0.35, 0.35) Å, Δω ~ U(-12°, 12°)），严格保持客体分子内共价键长不变，
+   并自动重算跨界 MIC 边与 xi_clash，辅助 Stage 2 多构象玻尔兹曼系综微调。
+3. SingleConformerLMDBDataset 与 MultiConformerSetLMDBDataset：
+   - 兼容 PyTorch Geometric Data 与纯 PyTorch GraphData 双模式；
+   - MultiConformerSetLMDBDataset 支持直接读取多构象 LMDB 或基于单构象库按 pair_key
+     聚合 + 动态刚体微扰补齐至 K 构象（支持训练时动态子采样 K ∈ [k_min, k_max]）。
+4. collate_single_graphs 与 collate_multi_conformer_sets：
+   - 同时产出 set_batch_idx（扁平索引）与 set_mask（[B, K_max] 变长集合掩码），
+     与 Phase 3 的 BoltzmannPool 无缝衔接。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import pickle
+import sqlite3
+import zlib
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .mic_graph_builder import MICGraphBuilder, wrap_positions_to_cell
+from .splits import canonicalize_smiles, make_pair_key
+
+PathLike = Union[str, Path]
+
+
+# ==============================================================================
+# 轻量图数据容器（与 torch_geometric.data.Data 属性完全对齐，支持无 PyG 本地单测）
+# ==============================================================================
+
+class GraphData:
+    """兼容 PyG Data 属性访问与 .to(device) 的紧凑图数据对象。"""
+
+    def __init__(self, **kwargs: Any) -> None:
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+    @property
+    def num_nodes(self) -> int:
+        return int(self.z.shape[0]) if hasattr(self, "z") else 0
+
+    @property
+    def num_graphs(self) -> int:
+        if hasattr(self, "batch") and self.batch is not None and self.batch.numel() > 0:
+            return int(self.batch.max().item()) + 1
+        return 1
+
+    def to(self, device: Union[str, torch.device], non_blocking: bool = False) -> "GraphData":
+        for k, v in self.__dict__.items():
+            if isinstance(v, torch.Tensor):
+                setattr(self, k, v.to(device, non_blocking=non_blocking))
+        return self
+
+    def pin_memory(self) -> "GraphData":
+        for k, v in self.__dict__.items():
+            if isinstance(v, torch.Tensor):
+                setattr(self, k, v.pin_memory())
+        return self
+
+    def keys(self) -> List[str]:
+        return list(self.__dict__.keys())
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.__dict__
+
+
+def dict_to_graph_data(graph_dict: Dict[str, Any], prefer_pyg: bool = True) -> Any:
+    """将 MICGraphBuilder 输出的 NumPy 图字典转换为 PyG Data 或 GraphData 张量对象。"""
+    tensors: Dict[str, Any] = {
+        "z": torch.as_tensor(graph_dict["z"], dtype=torch.long),
+        "atom_role": torch.as_tensor(graph_dict["atom_role"], dtype=torch.long),
+        "is_guest": torch.as_tensor(graph_dict["is_guest"], dtype=torch.bool),
+        "chem_feat": torch.as_tensor(graph_dict["chem_feat"], dtype=torch.float32),
+        "pos": torch.as_tensor(graph_dict["pos"], dtype=torch.float32),
+        "cell": torch.as_tensor(graph_dict["cell"], dtype=torch.float32).unsqueeze(0),  # [1, 3, 3]
+        "edge_index": torch.as_tensor(graph_dict["edge_index"], dtype=torch.long),
+        "edge_dist": torch.as_tensor(graph_dict["edge_dist"], dtype=torch.float32),
+        "edge_vec": torch.as_tensor(graph_dict["edge_vec"], dtype=torch.float32),
+        "edge_regime": torch.as_tensor(graph_dict["edge_regime"], dtype=torch.long),
+        "xi_clash": torch.as_tensor(graph_dict["xi_clash"], dtype=torch.float32).view(1, 2),
+        "n_osda": torch.tensor([float(graph_dict["n_osda"])], dtype=torch.float32),
+        "n_si": torch.tensor([float(graph_dict["n_si"])], dtype=torch.float32),
+        "y_osda": torch.tensor([float(graph_dict["y_osda"])], dtype=torch.float32),
+        "y_si": torch.tensor([float(graph_dict["y_si"])], dtype=torch.float32),
+        "zeolite_code": str(graph_dict.get("zeolite_code", "UNK")),
+        "smiles": str(graph_dict.get("smiles", "")),
+        "sample_id": str(graph_dict.get("sample_id", "")),
+    }
+
+    if prefer_pyg:
+        try:
+            from torch_geometric.data import Data  # type: ignore
+
+            return Data(**tensors)
+        except ImportError:
+            pass
+    return GraphData(**tensors)
+
+
+# ==============================================================================
+# 物理刚体姿态微扰器（保持客体分子内共价键长严格不变，仅扰动孔腔内刚体取向与质心）
+# ==============================================================================
+
+def _rodrigues_rotation(axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    """由单位旋转轴与旋转角构造 3x3 Rodrigues 旋转矩阵。"""
+    u = np.asarray(axis, dtype=np.float64)
+    u = u / max(np.linalg.norm(u), 1e-12)
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    k_mat = np.array(
+        [[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]],
+        dtype=np.float64,
+    )
+    return c * np.eye(3) + s * k_mat + (1.0 - c) * np.outer(u, u)
+
+
+def _unwrap_component_fractional(
+    frac_comp: np.ndarray,
+    cell: np.ndarray,
+) -> np.ndarray:
+    """对跨周期边界的单个客体分子做连续展开，避免刚体旋转撕裂分子共价键。"""
+    m = frac_comp.shape[0]
+    if m <= 1:
+        return frac_comp @ cell
+
+    # 以最近邻生成树（Prim 算法）逐原子展开分数坐标，支持任意跨界形态
+    unwrapped = np.zeros_like(frac_comp, dtype=np.float64)
+    visited = np.zeros(m, dtype=bool)
+    visited[0] = True
+    unwrapped[0] = frac_comp[0]
+
+    for _ in range(m - 1):
+        vis_idx = np.flatnonzero(visited)
+        rem_idx = np.flatnonzero(~visited)
+        best_d2 = math.inf
+        best_v = 0
+        best_r = 0
+        best_df = np.zeros(3, dtype=np.float64)
+        for v in vis_idx:
+            df = frac_comp[rem_idx] - frac_comp[v]
+            df -= np.round(df)
+            cart = df @ cell
+            d2 = np.sum(cart * cart, axis=1)
+            k = int(np.argmin(d2))
+            if float(d2[k]) < best_d2:
+                best_d2 = float(d2[k])
+                best_v = int(v)
+                best_r = int(rem_idx[k])
+                best_df = df[k]
+        unwrapped[best_r] = unwrapped[best_v] + best_df
+        visited[best_r] = True
+
+    return unwrapped @ cell
+
+
+class RigidBodyPosePerturber:
+    """孔腔内客体分子刚体姿态微扰器（Δt ~ U(-t_max, t_max), Δω ~ U(-rot_max, rot_max)）。
+
+    保证：
+    1. 分子筛骨架原子坐标严格不动；
+    2. 单胞内每个独立客体分子围绕自身质心执行刚体旋转 + 平移，分子内 GG 键长完全不变；
+    3. 按概率 clash_prob 注入略大幅度扰动以构造含空间位阻冲突样本，训练玻尔兹曼位阻门控 s_k。
+    """
+
+    def __init__(
+        self,
+        max_trans_angstrom: float = 0.35,
+        max_rot_deg: float = 12.0,
+        clash_prob: float = 0.15,
+        clash_trans_angstrom: float = 0.85,
+        clash_rot_deg: float = 30.0,
+        graph_builder: Optional[MICGraphBuilder] = None,
+    ) -> None:
+        self.max_trans = float(max_trans_angstrom)
+        self.max_rot_deg = float(max_rot_deg)
+        self.clash_prob = float(clash_prob)
+        self.clash_trans = float(clash_trans_angstrom)
+        self.clash_rot_deg = float(clash_rot_deg)
+        self.builder = graph_builder or MICGraphBuilder()
+
+    def perturb(
+        self,
+        base_graph: Dict[str, Any],
+        rng: Optional[np.random.Generator] = None,
+        force_clash: bool = False,
+    ) -> Dict[str, Any]:
+        """对单个图字典生成刚体微扰后的新构象图字典。"""
+        gen = rng if rng is not None else np.random.default_rng()
+        pos = np.array(base_graph["pos"], dtype=np.float64, copy=True)
+        cell = np.asarray(base_graph["cell"], dtype=np.float64)
+        inv_cell = np.linalg.inv(cell)
+        is_guest = np.asarray(base_graph["is_guest"], dtype=bool)
+
+        if not np.any(is_guest):
+            return dict(base_graph)
+
+        comp_ids = base_graph.get("guest_comp_ids")
+        if comp_ids is None:
+            comp_ids = np.where(is_guest, 0, -1)
+        else:
+            comp_ids = np.asarray(comp_ids, dtype=np.int32)
+
+        unique_cids = [int(c) for c in np.unique(comp_ids) if int(c) >= 0]
+        frac_all = pos @ inv_cell
+        frac_all = frac_all - np.floor(frac_all)
+
+        is_clash_mode = force_clash or (self.clash_prob > 0.0 and float(gen.random()) < self.clash_prob)
+        t_lim = self.clash_trans if is_clash_mode else self.max_trans
+        r_lim = self.clash_rot_deg if is_clash_mode else self.max_rot_deg
+
+        for cid in unique_cids:
+            idx = np.flatnonzero(comp_ids == cid)
+            if idx.size == 0:
+                continue
+            unwrapped = _unwrap_component_fractional(frac_all[idx], cell)
+            centroid = np.mean(unwrapped, axis=0, keepdims=True)
+
+            # 均匀球面采样旋转轴
+            axis = gen.normal(size=3)
+            norm = float(np.linalg.norm(axis))
+            axis = axis / norm if norm > 1e-8 else np.array([0.0, 0.0, 1.0])
+            angle_rad = math.radians(float(gen.uniform(-r_lim, r_lim)))
+            rot_mat = _rodrigues_rotation(axis, angle_rad)
+            trans = gen.uniform(-t_lim, t_lim, size=(1, 3))
+
+            new_cart = (unwrapped - centroid) @ rot_mat.T + centroid + trans
+            pos[idx] = wrap_positions_to_cell(new_cart, cell)
+
+        return self.builder.rebuild_edges_after_pose_update(base_graph, pos)
+
+
+# ==============================================================================
+# 序列化与键值存储后端（优先真实 LMDB；无 lmdb 包的精简本地环境自动回退 SQLite）
+# ==============================================================================
+
+def _pack_obj(obj: Any) -> bytes:
+    return zlib.compress(pickle.dumps(obj, protocol=4), level=3)
+
+
+def _unpack_obj(raw: bytes) -> Any:
+    return pickle.loads(zlib.decompress(raw))
+
+
+def _has_lmdb() -> bool:
+    try:
+        import lmdb  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def write_single_lmdb(
+    graphs: Sequence[Dict[str, Any]],
+    lmdb_path: PathLike,
+    map_size_gb: float = 4.0,
+    commit_interval: int = 1000,
+) -> Path:
+    """将单构象 MIC 图字典列表高效写入 LMDB（含元数据索引 __meta__）。"""
+    dst = Path(lmdb_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    meta = {
+        "format": "zeohge_single_v1",
+        "num_samples": len(graphs),
+        "sample_meta": [
+            {
+                "idx": i,
+                "sample_id": str(g.get("sample_id", f"s_{i:06d}")),
+                "zeolite_code": str(g.get("zeolite_code", "UNK")),
+                "smiles": str(g.get("smiles", "")),
+                "canonical_smiles": canonicalize_smiles(str(g.get("smiles", ""))),
+                "pair_key": make_pair_key(
+                    str(g.get("zeolite_code", "UNK")),
+                    canonicalize_smiles(str(g.get("smiles", ""))),
+                ),
+                "y_osda": float(g["y_osda"]),
+                "y_si": float(g["y_si"]),
+            }
+            for i, g in enumerate(graphs)
+        ],
+    }
+
+    if _has_lmdb():
+        import lmdb
+
+        env = lmdb.open(
+            str(dst),
+            map_size=int(map_size_gb * (1024 ** 3)),
+            subdir=True,
+            meminit=False,
+            map_async=True,
+        )
+        txn = env.begin(write=True)
+        try:
+            for i, g in enumerate(graphs):
+                txn.put(f"{i:08d}".encode("ascii"), _pack_obj(g))
+                if (i + 1) % commit_interval == 0:
+                    txn.commit()
+                    txn = env.begin(write=True)
+            txn.put(b"__meta__", _pack_obj(meta))
+            txn.commit()
+        finally:
+            env.sync()
+            env.close()
+        print(f"[lmdb_dataset] 已写入 LMDB: {dst} ({len(graphs)} 条单构象图)")
+        return dst
+
+    # 无 lmdb 扩展的轻量本地测试环境回退：在目标目录内写入兼容键值 SQLite 文件
+    dst.mkdir(parents=True, exist_ok=True)
+    db_file = dst / "fallback_store.sqlite"
+    if db_file.exists():
+        db_file.unlink()
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB)")
+        rows = [(f"{i:08d}", _pack_obj(g)) for i, g in enumerate(graphs)]
+        rows.append(("__meta__", _pack_obj(meta)))
+        conn.executemany("INSERT INTO kv (k, v) VALUES (?, ?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"[lmdb_dataset] 本地环境未安装 lmdb，已写入兼容 SQLite 缓存: {db_file} ({len(graphs)} 条)")
+    return dst
+
+
+def write_multi_pose_lmdb(
+    pose_sets: Sequence[Dict[str, Any]],
+    lmdb_path: PathLike,
+    map_size_gb: float = 8.0,
+    commit_interval: int = 200,
+) -> Path:
+    """将多构象集合列表写入 LMDB。
+
+    每条元素格式：
+        {
+            "pair_key": "CHA||...",
+            "zeolite_code": "CHA",
+            "smiles": "...",
+            "y_osda": float,
+            "y_si": float,
+            "n_osda": float,
+            "n_si": float,
+            "poses": [graph_dict_1, ..., graph_dict_K],
+        }
+    """
+    dst = Path(lmdb_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "format": "zeohge_multipose_v1",
+        "num_sets": len(pose_sets),
+        "pair_keys": [str(ps.get("pair_key", f"set_{i:06d}")) for i, ps in enumerate(pose_sets)],
+    }
+
+    if _has_lmdb():
+        import lmdb
+
+        env = lmdb.open(
+            str(dst),
+            map_size=int(map_size_gb * (1024 ** 3)),
+            subdir=True,
+            meminit=False,
+            map_async=True,
+        )
+        txn = env.begin(write=True)
+        try:
+            for i, ps in enumerate(pose_sets):
+                txn.put(f"{i:08d}".encode("ascii"), _pack_obj(ps))
+                if (i + 1) % commit_interval == 0:
+                    txn.commit()
+                    txn = env.begin(write=True)
+            txn.put(b"__meta__", _pack_obj(meta))
+            txn.commit()
+        finally:
+            env.sync()
+            env.close()
+        print(f"[lmdb_dataset] 已写入多构象集合 LMDB: {dst} ({len(pose_sets)} 个配对集合)")
+        return dst
+
+    dst.mkdir(parents=True, exist_ok=True)
+    db_file = dst / "fallback_store.sqlite"
+    if db_file.exists():
+        db_file.unlink()
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB)")
+        rows = [(f"{i:08d}", _pack_obj(ps)) for i, ps in enumerate(pose_sets)]
+        rows.append(("__meta__", _pack_obj(meta)))
+        conn.executemany("INSERT INTO kv (k, v) VALUES (?, ?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"[lmdb_dataset] 已写入兼容多构象 SQLite 缓存: {db_file} ({len(pose_sets)} 个集合)")
+    return dst
+
+
+class _KVReader:
+    """多进程安全的惰性只读 LMDB / SQLite 键值读取器。"""
+
+    def __init__(self, store_path: PathLike) -> None:
+        self.store_path = Path(store_path)
+        self._lmdb_env: Any = None
+        self._sqlite_conn: Optional[sqlite3.Connection] = None
+        self._is_sqlite = (self.store_path / "fallback_store.sqlite").exists()
+
+    def _ensure_open(self) -> None:
+        if self._is_sqlite:
+            if self._sqlite_conn is None:
+                self._sqlite_conn = sqlite3.connect(
+                    str(self.store_path / "fallback_store.sqlite"),
+                    check_same_thread=False,
+                )
+        else:
+            if self._lmdb_env is None:
+                import lmdb
+
+                self._lmdb_env = lmdb.open(
+                    str(self.store_path),
+                    subdir=self.store_path.is_dir(),
+                    readonly=True,
+                    lock=False,
+                    readahead=False,
+                    meminit=False,
+                )
+
+    def get(self, key: str) -> Any:
+        self._ensure_open()
+        if self._is_sqlite:
+            cur = self._sqlite_conn.execute("SELECT v FROM kv WHERE k = ?", (key,))  # type: ignore[union-attr]
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"键不存在: {key}")
+            return _unpack_obj(row[0])
+
+        with self._lmdb_env.begin(write=False) as txn:
+            raw = txn.get(key.encode("ascii"))
+            if raw is None:
+                raise KeyError(f"LMDB 键不存在: {key}")
+            return _unpack_obj(raw)
+
+    def close(self) -> None:
+        if self._lmdb_env is not None:
+            self._lmdb_env.close()
+            self._lmdb_env = None
+        if self._sqlite_conn is not None:
+            self._sqlite_conn.close()
+            self._sqlite_conn = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        # 支持多进程 DataLoader 跨进程 pickle，子进程按需重新打开句柄
+        return {"store_path": self.store_path, "_is_sqlite": self._is_sqlite}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.store_path = state["store_path"]
+        self._is_sqlite = state["_is_sqlite"]
+        self._lmdb_env = None
+        self._sqlite_conn = None
+
+
+# ==============================================================================
+# PyTorch Dataset：单构象与多构象集合数据集
+# ==============================================================================
+
+class SingleConformerLMDBDataset(Dataset):
+    """Stage 1 单构象高吞吐 LMDB 数据集。"""
+
+    def __init__(
+        self,
+        lmdb_path: PathLike,
+        indices: Optional[Sequence[int]] = None,
+        perturber: Optional[RigidBodyPosePerturber] = None,
+        perturb_prob: float = 0.0,
+        prefer_pyg: bool = True,
+    ) -> None:
+        self.reader = _KVReader(lmdb_path)
+        self.meta = self.reader.get("__meta__")
+        total = int(self.meta["num_samples"])
+        self.indices = [int(i) for i in indices] if indices is not None else list(range(total))
+        self.perturber = perturber
+        self.perturb_prob = float(perturb_prob)
+        self.prefer_pyg = bool(prefer_pyg)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def get_raw_dict(self, item: int) -> Dict[str, Any]:
+        real_idx = self.indices[item]
+        return self.reader.get(f"{real_idx:08d}")
+
+    def __getitem__(self, item: int) -> Any:
+        graph_dict = self.get_raw_dict(item)
+        if self.perturber is not None and self.perturb_prob > 0.0:
+            if float(np.random.random()) < self.perturb_prob:
+                graph_dict = self.perturber.perturb(graph_dict)
+        return dict_to_graph_data(graph_dict, prefer_pyg=self.prefer_pyg)
+
+    def close(self) -> None:
+        self.reader.close()
+
+
+class MultiConformerSetLMDBDataset(Dataset):
+    """Stage 2 多构象集合数据集（每个样本返回同一 (zeolite, osda) 配对的 K 个构象）。
+
+    支持两种输入源：
+    1. 预构建的多构象集合 LMDB（format == 'zeohge_multipose_v1'，例如 VOID 对接 K=8 构象库）；
+    2. 单构象 LMDB（format == 'zeohge_single_v1'）：自动按 pair_key 分组，
+       并用 RigidBodyPosePerturber 实时补充/微扰至 k_poses 个构象（训练期支持随机子采样 [k_min, k_max]）。
+    """
+
+    def __init__(
+        self,
+        lmdb_path: PathLike,
+        indices: Optional[Sequence[int]] = None,
+        k_poses: int = 8,
+        k_min_subsample: Optional[int] = None,
+        k_max_subsample: Optional[int] = None,
+        perturber: Optional[RigidBodyPosePerturber] = None,
+        keep_clean_anchor: bool = True,
+        deterministic_seed: Optional[int] = None,
+        prefer_pyg: bool = True,
+    ) -> None:
+        self.reader = _KVReader(lmdb_path)
+        self.meta = self.reader.get("__meta__")
+        self.fmt = str(self.meta.get("format", "zeohge_single_v1"))
+        self.k_poses = int(k_poses)
+        self.k_min = int(k_min_subsample) if k_min_subsample is not None else self.k_poses
+        self.k_max = int(k_max_subsample) if k_max_subsample is not None else self.k_poses
+        self.perturber = perturber or RigidBodyPosePerturber()
+        self.keep_clean_anchor = bool(keep_clean_anchor)
+        self.deterministic_seed = deterministic_seed
+        self.prefer_pyg = bool(prefer_pyg)
+
+        if self.fmt == "zeohge_multipose_v1":
+            total_sets = int(self.meta["num_sets"])
+            self.set_indices: List[int] = (
+                [int(i) for i in indices] if indices is not None else list(range(total_sets))
+            )
+            self.pair_groups: List[List[int]] = []
+        else:
+            # 单构象 LMDB：按 pair_key 聚合为集合
+            sample_meta = self.meta["sample_meta"]
+            active = set(int(i) for i in indices) if indices is not None else set(range(len(sample_meta)))
+            grouped: Dict[str, List[int]] = defaultdict(list)
+            for m in sample_meta:
+                idx = int(m["idx"])
+                if idx in active:
+                    grouped[str(m["pair_key"])].append(idx)
+            self.pair_groups = [grouped[k] for k in sorted(grouped.keys())]
+            self.set_indices = []
+
+    def __len__(self) -> int:
+        return len(self.set_indices) if self.fmt == "zeohge_multipose_v1" else len(self.pair_groups)
+
+    def __getitem__(self, item: int) -> Dict[str, Any]:
+        rng = (
+            np.random.default_rng(self.deterministic_seed + item)
+            if self.deterministic_seed is not None
+            else np.random.default_rng()
+        )
+        target_k = (
+            int(rng.integers(self.k_min, self.k_max + 1))
+            if self.k_min < self.k_max
+            else self.k_poses
+        )
+        target_k = max(1, target_k)
+
+        if self.fmt == "zeohge_multipose_v1":
+            raw_set = self.reader.get(f"{self.set_indices[item]:08d}")
+            raw_poses: List[Dict[str, Any]] = list(raw_set["poses"])
+            if len(raw_poses) >= target_k:
+                chosen_idx = rng.choice(len(raw_poses), size=target_k, replace=False)
+                poses = [raw_poses[int(i)] for i in chosen_idx]
+            else:
+                poses = list(raw_poses)
+                while len(poses) < target_k:
+                    base = raw_poses[int(rng.integers(0, len(raw_poses)))]
+                    poses.append(self.perturber.perturb(base, rng=rng))
+            y_osda = float(raw_set["y_osda"])
+            y_si = float(raw_set["y_si"])
+            n_osda = float(raw_set["n_osda"])
+            n_si = float(raw_set["n_si"])
+            pair_key = str(raw_set.get("pair_key", ""))
+        else:
+            member_idxs = self.pair_groups[item]
+            base_dicts = [self.reader.get(f"{idx:08d}") for idx in member_idxs]
+            # 取同一配对最优（最低能量）构象或首个构象的标签作为真值
+            anchor = min(base_dicts, key=lambda g: float(g["y_osda"]))
+            y_osda = float(anchor["y_osda"])
+            y_si = float(anchor["y_si"])
+            n_osda = float(anchor["n_osda"])
+            n_si = float(anchor["n_si"])
+            pair_key = make_pair_key(
+                str(anchor.get("zeolite_code", "UNK")),
+                canonicalize_smiles(str(anchor.get("smiles", ""))),
+            )
+
+            poses = []
+            if self.keep_clean_anchor:
+                poses.append(base_dicts[0])
+            for g in base_dicts[1:]:
+                if len(poses) >= target_k:
+                    break
+                poses.append(g)
+            while len(poses) < target_k:
+                src_g = base_dicts[int(rng.integers(0, len(base_dicts)))]
+                poses.append(self.perturber.perturb(src_g, rng=rng))
+
+        pose_graphs = [dict_to_graph_data(p, prefer_pyg=self.prefer_pyg) for p in poses]
+        return {
+            "poses": pose_graphs,
+            "pair_key": pair_key,
+            "y_osda": y_osda,
+            "y_si": y_si,
+            "n_osda": n_osda,
+            "n_si": n_si,
+        }
+
+    def close(self) -> None:
+        self.reader.close()
+
+
+# ==============================================================================
+# 批整理器（Collate）：单构象批与变长多构象集合批
+# ==============================================================================
+
+def collate_single_graphs(graphs: Sequence[Any]) -> GraphData:
+    """将 B 个单构象图对象拼装为一个不相交并图批次（兼容纯 PyTorch 与 PyG 模型）。"""
+    if not graphs:
+        raise ValueError("collate_single_graphs 收到空列表。")
+
+    z_list, role_list, guest_list, chem_list, pos_list, cell_list = [], [], [], [], [], []
+    ei_list, ed_list, ev_list, er_list = [], [], [], []
+    xi_list, nosda_list, nsi_list, yosda_list, ysi_list = [], [], [], [], []
+    batch_list = []
+    zeolites, smiles_list, sample_ids = [], [], []
+
+    node_offset = 0
+    for b_idx, g in enumerate(graphs):
+        n_nodes = int(g.z.shape[0])
+        z_list.append(g.z)
+        role_list.append(g.atom_role)
+        guest_list.append(g.is_guest)
+        chem_list.append(g.chem_feat)
+        pos_list.append(g.pos)
+        cell_list.append(g.cell.view(1, 3, 3))
+        batch_list.append(torch.full((n_nodes,), b_idx, dtype=torch.long))
+
+        ei_list.append(g.edge_index + node_offset)
+        ed_list.append(g.edge_dist)
+        ev_list.append(g.edge_vec)
+        er_list.append(g.edge_regime)
+
+        xi_list.append(g.xi_clash.view(1, 2))
+        nosda_list.append(g.n_osda.view(1))
+        nsi_list.append(g.n_si.view(1))
+        yosda_list.append(g.y_osda.view(1))
+        ysi_list.append(g.y_si.view(1))
+
+        zeolites.append(getattr(g, "zeolite_code", "UNK"))
+        smiles_list.append(getattr(g, "smiles", ""))
+        sample_ids.append(getattr(g, "sample_id", ""))
+        node_offset += n_nodes
+
+    return GraphData(
+        z=torch.cat(z_list, dim=0),
+        atom_role=torch.cat(role_list, dim=0),
+        is_guest=torch.cat(guest_list, dim=0),
+        chem_feat=torch.cat(chem_list, dim=0),
+        pos=torch.cat(pos_list, dim=0),
+        cell=torch.cat(cell_list, dim=0),
+        batch=torch.cat(batch_list, dim=0),
+        edge_index=torch.cat(ei_list, dim=1),
+        edge_dist=torch.cat(ed_list, dim=0),
+        edge_vec=torch.cat(ev_list, dim=0),
+        edge_regime=torch.cat(er_list, dim=0),
+        xi_clash=torch.cat(xi_list, dim=0),
+        n_osda=torch.cat(nosda_list, dim=0),
+        n_si=torch.cat(nsi_list, dim=0),
+        y_osda=torch.cat(yosda_list, dim=0),
+        y_si=torch.cat(ysi_list, dim=0),
+        zeolite_code=zeolites,
+        smiles=smiles_list,
+        sample_id=sample_ids,
+    )
+
+
+def collate_multi_conformer_sets(set_items: Sequence[Dict[str, Any]]) -> GraphData:
+    """将 B 个变长多构象集合展平为单次前向图批次，同时附加集合归属索引与掩码。
+
+    输出附加字段：
+      - set_batch_idx: int64 [sum_K]，映射每个构象图至其父集合 b ∈ [0, B-1]
+      - set_sizes:     int64 [B]，各集合实际构象数 K_b
+      - set_mask:      bool [B, K_max]，变长集合有效位掩码
+      - set_y_osda:    float32 [B]，集合级真实结合能 (kJ/mol OSDA)
+      - set_y_si:      float32 [B]，集合级真实结合能 (kJ/mol Si)
+      - set_n_osda:    float32 [B]
+      - set_n_si:      float32 [B]
+      - set_pair_keys: List[str]
+    """
+    if not set_items:
+        raise ValueError("collate_multi_conformer_sets 收到空列表。")
+
+    flat_graphs: List[Any] = []
+    set_batch_idx_list: List[int] = []
+    set_sizes: List[int] = []
+    set_y_osda: List[float] = []
+    set_y_si: List[float] = []
+    set_n_osda: List[float] = []
+    set_n_si: List[float] = []
+    set_pair_keys: List[str] = []
+
+    for b_idx, item in enumerate(set_items):
+        poses = item["poses"]
+        k_b = len(poses)
+        if k_b == 0:
+            raise ValueError(f"第 {b_idx} 个构象集合为空。")
+        flat_graphs.extend(poses)
+        set_batch_idx_list.extend([b_idx] * k_b)
+        set_sizes.append(k_b)
+        set_y_osda.append(float(item["y_osda"]))
+        set_y_si.append(float(item["y_si"]))
+        set_n_osda.append(float(item["n_osda"]))
+        set_n_si.append(float(item["n_si"]))
+        set_pair_keys.append(str(item.get("pair_key", "")))
+
+    batch_graph = collate_single_graphs(flat_graphs)
+    bsz = len(set_items)
+    k_max = max(set_sizes)
+    set_mask = torch.zeros((bsz, k_max), dtype=torch.bool)
+    for b_idx, k_b in enumerate(set_sizes):
+        set_mask[b_idx, :k_b] = True
+
+    batch_graph.set_batch_idx = torch.tensor(set_batch_idx_list, dtype=torch.long)
+    batch_graph.set_sizes = torch.tensor(set_sizes, dtype=torch.long)
+    batch_graph.set_mask = set_mask
+    batch_graph.set_y_osda = torch.tensor(set_y_osda, dtype=torch.float32)
+    batch_graph.set_y_si = torch.tensor(set_y_si, dtype=torch.float32)
+    batch_graph.set_n_osda = torch.tensor(set_n_osda, dtype=torch.float32)
+    batch_graph.set_n_si = torch.tensor(set_n_si, dtype=torch.float32)
+    batch_graph.set_pair_keys = set_pair_keys
+    return batch_graph

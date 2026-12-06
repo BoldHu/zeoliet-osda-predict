@@ -1,0 +1,92 @@
+# ==============================================================================
+# ZeoHGE (HGE-Former) .gitignore
+# 代码-数据彻底分离：严禁将大体积数据集、力场源码包、LMDB 缓存与权重推入 GitHub
+# ==============================================================================
+
+# 1. 受保护的本地第三方力场源码包与一切归档压缩包
+gulp-6.2.tgz
+*.tgz
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.tar
+*.zip
+*.7z
+
+# 2. 数据集、LMDB 图缓存与高通量筛选产出
+raw_data/
+processed_lmdb/
+screening_runs/
+local_ssd_cache/
+local_project_data/
+results_from_drive/
+paper_outputs/
+*.lmdb
+*.lmdb-lock
+*.mdb
+*.parquet
+*.feather
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+
+# 3. 模型权重、训练日志与实验输出
+checkpoints/
+logs/
+outputs/
+wandb/
+mlruns/
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.jsonl
+
+# 4. Python 编译缓存、构建产物与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+build/
+dist/
+develop-eggs/
+eggs/
+.eggs/
+parts/
+sdist/
+wheels/
+*.egg-info/
+*.egg
+MANIFEST
+.venv/
+venv/
+env/
+.conda/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 5. Jupyter Notebook 临时检查点
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# 6. 编辑器、环境变量与系统杂项
+.env
+.env.*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.tmp.*

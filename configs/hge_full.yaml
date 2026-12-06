@@ -1,0 +1,142 @@
+# ==============================================================================
+# HGE-Former 全量论文实验配置（RUN_MODE = "full"）
+# 对应《中国科学：技术科学》技术方案第 5.2 与 5.4 节超参数及目标指标线
+# ==============================================================================
+
+run_mode: "full"
+seed: 42
+deterministic: false
+
+data:
+  lmdb_key: "lmdb_osdb_full"
+  multi_pose_lmdb_key: "lmdb_multi_pose_k8"
+  num_samples: null   # null 表示使用 OSDB 全部 112,426 条复合物样本
+  split_ratios: [0.8, 0.1, 0.1]
+  active_splits: ["random", "osda_scaffold", "zeolite_topology"]
+  external_test_name: "zenodo_15657107_moler"
+  pair_group_keys: ["zeolite_code", "canonical_smiles"]
+
+graph:
+  rc_hh: 5.0
+  rc_gg: 5.0
+  rc_hg: 8.0
+  rc_gh: 8.0
+  max_neighbors_cov: 24
+  max_neighbors_hg: 48
+  use_mic_exact: true
+  min_cell_image_range: 1
+  num_atom_roles: 5
+  chem_feature_dim: 8
+
+model:
+  name: "HGEFormer"
+  hidden_dim: 256
+  num_layers: 4
+  num_heads: 8
+  ffn_multiplier: 2.67
+  num_rbf: 32
+  envelope_p: 5
+  vdw_d0: 3.4
+  vdw_eps: 0.5
+  dropout: 0.05
+  attention_dropout: 0.05
+  use_bessel_vdw: true
+  use_role_embedding: true
+  use_decoupled_attention: true
+  use_guest_readout: true
+  use_clash_gate: true
+  pool_mode: "boltzmann_gate"
+  beta_init: 0.15
+  beta_min: 0.01
+
+loss:
+  huber_delta: 5.0
+  lambda_si: 1.0
+  lambda_rank: 0.1
+  rank_margin: 1.0
+
+stage1:
+  epochs: 90
+  batch_size: 64
+  grad_accum_steps: 2   # 有效批大小 = 128
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  betas: [0.9, 0.999]
+  warmup_epochs: 5
+  max_grad_norm: 1.0
+  patience: 15
+  amp: true
+  amp_dtype: "bf16"
+  num_workers: 4
+  compile_model: true
+  compile_mode: "reduce-overhead"
+  save_every_epoch: true
+
+stage2:
+  enabled: true
+  k_poses: 8
+  k_min_subsample: 4
+  k_max_subsample: 8
+  epochs: 25
+  set_batch_size: 16    # 单步包含 16 x 8 = 128 个复合物图
+  backbone_lr: 5.0e-5
+  head_lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  warmup_epochs: 2
+  max_grad_norm: 1.0
+  patience: 8
+  amp: true
+  amp_dtype: "bf16"
+  perturb_trans_angstrom: 0.35
+  perturb_rot_deg: 12.0
+
+k_sensitivity:
+  num_pairs: 300
+  k_values: [1, 2, 4, 8, 12, 16]
+  single_random_repeats: 10
+  pool_modes:
+    - "single_random"
+    - "min"
+    - "mean"
+    - "attention"
+    - "boltzmann_gate"
+    - "free_energy_lse"
+
+evaluation:
+  top_ns: [10, 50, 100]
+  lower_is_better: true
+  bootstrap_resamples: 1000
+  confidence_level: 0.95
+
+# 《中国科学：技术科学》投稿核心达标线与优秀线（供 06 号笔记本自动核对）
+publication_targets:
+  random_split:
+    acceptable_mae_osda: 4.2
+    acceptable_mae_si: 0.32
+    acceptable_r2: 0.960
+    excellent_mae_osda: 3.0
+    excellent_mae_si: 0.22
+    excellent_r2: 0.980
+  osda_scaffold_ood:
+    acceptable_r2: 0.87
+    acceptable_spearman: 0.90
+    excellent_r2: 0.92
+    excellent_spearman: 0.94
+  zeolite_topology_ood:
+    acceptable_spearman: 0.84
+    acceptable_r2: 0.78
+    excellent_spearman: 0.90
+    excellent_r2: 0.85
+  multi_conformer_k8:
+    acceptable_variance_reduction: 0.50
+    acceptable_spearman_vs_gulp: 0.86
+    excellent_spearman_vs_gulp: 0.91
+  screening_gulp_verification:
+    acceptable_novel_hits: 5
+    acceptable_spearman_top60: 0.78
+    acceptable_speedup_factor: 1000.0
+    excellent_novel_hits: 10
+    excellent_spearman_top60: 0.86
+    excellent_speedup_factor: 3000.0

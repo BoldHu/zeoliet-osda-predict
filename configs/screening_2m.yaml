@@ -1,0 +1,107 @@
+# ==============================================================================
+# 实验 5：230 万虚拟季铵盐分子库三阶漏斗筛选配置
+# 默认目标体系：CHA（菱沸石）与 AEI（梨形笼沸石）双目标相竞争筛选
+# ==============================================================================
+
+screening_name: "zeobind_2m_cha_aei_dual_phase"
+seed: 42
+
+# 目标分子筛与竞争相几何参数（来源：IZA 结构数据库标准纯硅骨架）
+target_zeolites:
+  primary_target: "AEI"
+  competing_phase: "CHA"
+  frameworks:
+    CHA:
+      name_zh: "菱沸石 (CHA)"
+      iza_code: "CHA"
+      cif_filename: "CHA.cif"
+      largest_included_sphere_di: 7.37      # 最大包含球直径 Di (Å)
+      largest_free_sphere_df: 3.72          # 最大自由扩散球直径 Df (Å)
+      cage_void_volume_ang3: 316.0          # 单笼有效可及空腔体积 (Å³)
+      unit_cell_void_volume_ang3: 948.0     # 单胞总可及空腔体积 (Å³，含 3 笼)
+      n_si_per_uc: 36
+      default_osda_loading: 3               # 每单胞常规模板剂装载数（每笼 1 个）
+      industrial_reference:
+        name: "TMAda+"
+        smiles: "C[N+](C)(C)C12CC3CC(CC(C3)C1)C2"
+    AEI:
+      name_zh: "梨形笼沸石 (AEI)"
+      iza_code: "AEI"
+      cif_filename: "AEI.cif"
+      largest_included_sphere_di: 7.33      # 最大包含球直径 Di (Å)
+      largest_free_sphere_df: 3.84          # 最大自由扩散球直径 Df (Å)
+      cage_void_volume_ang3: 325.0          # 单梨形笼有效可及空腔体积 (Å³)
+      unit_cell_void_volume_ang3: 1300.0    # 单胞总可及空腔体积 (Å³，含 4 笼)
+      n_si_per_uc: 48
+      default_osda_loading: 4               # 每单胞常规模板剂装载数（每笼 1 个）
+      industrial_reference:
+        name: "DM35DMP+"
+        smiles: "CC1CC(C)C[N+](C)(C)C1"
+
+# 第一阶：百万级理化性质、合成可及性与孔腔三维尺寸快速初筛（CPU 多进程）
+stage1_filter:
+  expected_library_size: 2300000
+  smoke_max_molecules: 5000
+  chunk_size: 5000
+  num_workers: -1   # -1 表示自动使用全部可用 CPU 核心
+  # 理化与水热稳定性约束
+  allowed_formal_charges: [1, 2]
+  require_quaternary_nitrogen: true
+  allowed_elements: ["C", "H", "N", "O", "F"]
+  min_heavy_atoms: 8
+  max_heavy_atoms: 24
+  max_rotatable_bonds: 6
+  min_cn_ratio: 4.0
+  max_cn_ratio: 16.0
+  # 合成可及性约束（Ertl SA Score）
+  max_sa_score: 3.8
+  # 孔腔三维尺寸互补初筛（ETKDGv3 单构象主轴包围盒 + 范德华体积占据率）
+  etkdg_seed: 42
+  min_volume_occupancy: 0.45
+  max_volume_occupancy: 0.82
+  max_short_axis_vs_di_ratio: 0.96
+  max_long_axis_angstrom: 10.5
+  target_survivor_cap: 30000
+
+# 第二阶：VOID 隔离多构象对接 + HGE-Former 系综精排 + 新颖度与相竞争选择性筛选
+stage2_void_hge:
+  smoke_max_candidates: 12
+  full_max_candidates: 25000
+  k_poses_smoke: 5
+  k_poses_full: 8
+  void_num_workers: 4
+  void_per_molecule_timeout_sec: 120
+  inference_batch_size: 64
+  # 结构新颖度约束（相对 OSDB 全部已知 OSDA 的 ECFP4 最大 Tanimoto 相似度）
+  ecfp_radius: 2
+  ecfp_nbits: 2048
+  max_tanimoto_smax: 0.55
+  # 双相竞争选择性能定义：Delta_E_sel = E_eff(AEI) - E_eff(CHA)
+  # 越负代表越偏好 AEI，越正代表越偏好 CHA
+  pareto_selection:
+    rank_top_k_save: 100
+    gulp_verify_total_full: 60
+    gulp_verify_cha_top_full: 30
+    gulp_verify_aei_selective_top_full: 30
+    gulp_verify_cha_top_smoke: 1
+    gulp_verify_aei_selective_top_smoke: 1
+    # 综合排序权重（用于非支配前沿内部细排）
+    weight_binding_energy: 0.45
+    weight_phase_selectivity: 0.30
+    weight_sa_score: 0.15
+    weight_novelty: 0.10
+
+# 第三阶：GULPy + GULP 6.2 Dreiding 力场弛豫闭环验证
+stage3_gulp:
+  force_field: "dreiding"
+  force_field_lib: "dreiding.lib"
+  charge_method: "qeq"
+  opt_keywords: ["opti", "conp", "prop"]
+  max_opt_cycles: 500
+  task_timeout_sec: 240
+  num_workers: 4
+  smoke_max_complexes: 2
+  # 力场结合能合理范围警戒阈值（kJ/mol OSDA）
+  sanity_energy_range_osda: [-350.0, 50.0]
+  # 最终挑选用于论文图 7 与机理分析的明星新型模板剂数量
+  star_candidates_top_n: 6

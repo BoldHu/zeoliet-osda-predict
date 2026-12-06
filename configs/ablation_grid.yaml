@@ -1,0 +1,132 @@
+# ==============================================================================
+# 实验 2：系统消融实验开关矩阵（Model A ~ Model F）
+# 严格控制变量验证四项核心物理模块与多构象系综聚合的独立增量贡献
+# ==============================================================================
+
+experiment:
+  name: "ablation_model_A_to_F"
+  seed: 42
+  splits: ["random", "osda_scaffold"]
+  epochs_smoke: 12
+  epochs_full: 50
+  stage2_epochs_smoke: 8
+  stage2_epochs_full: 20
+  k_poses_smoke: 5
+  k_poses_full: 8
+  batch_size: 64
+  grad_accum_steps: 2
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  warmup_epochs: 3
+  patience: 12
+  amp: true
+
+# 公共几何与网络宽度超参（保证 Model A ~ Model F 参数量级公平可比）
+shared_architecture:
+  hidden_dim: 256
+  num_layers: 4
+  num_heads: 8
+  ffn_multiplier: 2.67
+  num_rbf: 32
+  envelope_p: 5
+  vdw_d0: 3.4
+  vdw_eps: 0.5
+  dropout: 0.05
+  attention_dropout: 0.05
+  beta_init: 0.15
+  beta_min: 0.01
+
+models:
+  model_A:
+    label_en: "Model A (Base Periodic-GT)"
+    label_zh: "模型 A（基础周期图变换器）"
+    description: "标量距离倒数 1/d + 全图参数共享注意力 + 全晶胞原子平均池化 + 单构象打分"
+    use_bessel_vdw: false
+    use_role_embedding: false
+    use_decoupled_attention: false
+    use_guest_readout: false
+    use_multi_conformer: false
+    use_clash_gate: false
+    pool_mode: "single"
+
+  model_B:
+    label_en: "Model B (+ Bessel RBF & vdW)"
+    label_zh: "模型 B（+ 包络球贝塞尔基与 vdW 核）"
+    description: "替换 1/d 为 5 阶包络球贝塞尔径向基与软截断色散-排斥物理先验核"
+    use_bessel_vdw: true
+    use_role_embedding: false
+    use_decoupled_attention: false
+    use_guest_readout: false
+    use_multi_conformer: false
+    use_clash_gate: false
+    pool_mode: "single"
+
+  model_C:
+    label_en: "Model C (+ Role & Tri-Regime Attn)"
+    label_zh: "模型 C（+ 角色嵌入与三域解耦注意力）"
+    description: "在模型 B 基础上引入主客体相态角色与电性特征及 HH/GG/HG/GH 四通道解耦注意力"
+    use_bessel_vdw: true
+    use_role_embedding: true
+    use_decoupled_attention: true
+    use_guest_readout: false
+    use_multi_conformer: false
+    use_clash_gate: false
+    pool_mode: "single"
+
+  model_D:
+    label_en: "Model D (HGE-Former-Single)"
+    label_zh: "模型 D（+ 客体界面读出 / 单构象完整版）"
+    description: "将全晶胞池化替换为客体跨界原子级能量分解读出，消除纯硅骨架背景干扰"
+    use_bessel_vdw: true
+    use_role_embedding: true
+    use_decoupled_attention: true
+    use_guest_readout: true
+    use_multi_conformer: false
+    use_clash_gate: false
+    pool_mode: "single"
+
+  model_E:
+    label_en: "Model E (+ Multi-Conformer Mean)"
+    label_zh: "模型 E（+ 多构象算术平均池化）"
+    description: "引入 K 构象集合输入，采用等权算术平均池化聚合单构象结合能"
+    use_bessel_vdw: true
+    use_role_embedding: true
+    use_decoupled_attention: true
+    use_guest_readout: true
+    use_multi_conformer: true
+    use_clash_gate: false
+    pool_mode: "mean"
+
+  model_F:
+    label_en: "Model F (HGE-Former Full)"
+    label_zh: "模型 F（完整 HGE-Former：+ 门控玻尔兹曼池化）"
+    description: "完整架构：在模型 D 骨干上叠加位阻置信门控与可学习逆温度玻尔兹曼系综聚合"
+    use_bessel_vdw: true
+    use_role_embedding: true
+    use_decoupled_attention: true
+    use_guest_readout: true
+    use_multi_conformer: true
+    use_clash_gate: true
+    pool_mode: "boltzmann_gate"
+
+# 附加池化算子对比（用于实验 2 补充分析及实验 3 未弛豫多构象抗噪对比）
+pool_operator_variants:
+  - name: "single_random"
+    label_zh: "单构象随机抽样"
+    use_clash_gate: false
+  - name: "min"
+    label_zh: "极小值池化 (Min-Pool)"
+    use_clash_gate: false
+  - name: "mean"
+    label_zh: "算术平均池化 (Mean-Pool)"
+    use_clash_gate: false
+  - name: "attention"
+    label_zh: "集合注意力池化 (DeepSets-Attn)"
+    use_clash_gate: false
+  - name: "free_energy_lse"
+    label_zh: "自由能对数配分池化 (Boltzmann-LSE)"
+    use_clash_gate: true
+  - name: "boltzmann_gate"
+    label_zh: "置信门控玻尔兹曼池化 (Ours)"
+    use_clash_gate: true

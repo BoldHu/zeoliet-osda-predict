@@ -1,0 +1,77 @@
+# ==============================================================================
+# ZeoHGE (HGE-Former) 统一路径配置（Google Colab + Google Drive + 本地缓存）
+# ==============================================================================
+
+project:
+  name: "zeolite-osda-hge"
+  package_name: "zeohge"
+  model_name: "HGE-Former"
+
+github:
+  repo_url: "https://github.com/BoldHu/zeoliet-osda-predict.git"
+  branch: "main"
+  colab_repo_dir: "/content/zeolite-osda-hge"
+
+drive:
+  mount_point: "/content/drive"
+  project_root: "/content/drive/MyDrive/Zeolite_OSDA_Project"
+  # 若 VS Code 远程 Colab 内核不支持原生交互式挂载，可通过环境变量 ZEOHGE_RCLONE_REMOTE 指定 rclone 远端名
+  rclone_remote_env: "ZEOHGE_RCLONE_REMOTE"
+
+drive_subdirs:
+  # 预编译外部计算工具与隔离环境缓存
+  tools: "tools"
+  gulp_tarball: "tools/gulp-6.2.tgz"
+  gulp_compiled: "tools/gulp_compiled"
+  gulp_binary: "tools/gulp_compiled/gulp"
+  gulp_lib: "tools/gulp_compiled/Libraries"
+  envs: "envs"
+  void_env_tarball: "envs/void_env_py38.tar.gz"
+
+  # 原始数据集目录
+  raw_data: "raw_data"
+  osdb_raw: "raw_data/osdb"
+  zenodo_15657107: "raw_data/zenodo_15657107"
+  iza_cifs: "raw_data/iza_cifs"
+  zeobind_2m: "raw_data/zeobind_2m"
+
+  # 预处理 MIC 周期异质图 LMDB 缓存与冻结划分文件
+  processed_lmdb: "processed_lmdb"
+  lmdb_smoke_5k: "processed_lmdb/smoke_5k.lmdb"
+  lmdb_osdb_full: "processed_lmdb/osdb_full_single.lmdb"
+  lmdb_multi_pose_k8: "processed_lmdb/multi_pose_sets_k8.lmdb"
+  splits_frozen: "processed_lmdb/splits_frozen_seed42.json"
+
+  # 训练断点与最优权重目录
+  checkpoints: "checkpoints"
+  ckpt_smoke: "checkpoints/smoke"
+  ckpt_stage1: "checkpoints/hge_stage1"
+  ckpt_stage2: "checkpoints/hge_stage2_boltzmann"
+  ckpt_ablations: "checkpoints/ablations"
+  ckpt_baselines: "checkpoints/baselines"
+
+  # 230 万虚拟库漏斗筛选产物目录
+  screening_runs: "screening_runs"
+  screening_stage1_parquet: "screening_runs/stage1_filtered_candidates.parquet"
+  screening_stage2_poses_dir: "screening_runs/stage2_void_poses_tar"
+  screening_stage2_ranked_csv: "screening_runs/stage2_hge_ranked_top100.csv"
+  screening_stage3_gulp_csv: "screening_runs/stage3_gulp62_verified_top60.csv"
+
+  # 论文定量指标、600 DPI 图表与中文三线表目录
+  paper_outputs: "paper_outputs"
+  metrics_summary: "paper_outputs/metrics_summary"
+  figures_600dpi: "paper_outputs/figures_600dpi"
+  tables_latex: "paper_outputs/tables_latex"
+
+local_runtime:
+  # Colab 高速本地 SSD 缓存路径（训练前顺序拷贝云盘 LMDB 至此）
+  ssd_cache_dir: "/content/local_ssd_cache"
+  # 隔离环境解压位置（15 秒快速恢复）
+  void_env_dir: "/opt/envs/void_env"
+  void_python: "/opt/envs/void_env/bin/python"
+  zeopp_network_bin: "/opt/envs/void_env/bin/network"
+  gulp_local_dir: "/opt/tools/gulp_compiled"
+  gulp_local_bin: "/opt/tools/gulp_compiled/gulp"
+  gulp_local_lib: "/opt/tools/gulp_compiled/Libraries"
+  font_cache_dir: "/usr/local/share/fonts/zeohge"
+  tmp_work_dir: "/tmp/zeohge_work"

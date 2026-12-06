@@ -1,0 +1,135 @@
+# ==============================================================================
+# 实验 1：7 组对比基线模型统一超参数配置
+# 与 HGE-Former 严格共享同一冻结划分 splits_frozen_seed42.json 与双单位评价体系
+# ==============================================================================
+
+common:
+  seed: 42
+  splits: ["random", "osda_scaffold", "zeolite_topology"]
+  external_test: "zenodo_15657107_moler"
+  epochs_smoke: 12
+  epochs_full: 60
+  patience: 12
+  batch_size: 64
+  grad_accum_steps: 2
+  max_grad_norm: 1.0
+  amp: true
+  amp_dtype: "auto"
+  huber_delta: 5.0
+  lambda_si: 1.0
+
+models:
+  xgboost_desc:
+    enabled: true
+    family: "descriptor_ml"
+    display_name: "XGBoost-Desc"
+    display_name_zh: "手工描述符-XGBoost"
+    features:
+      rdkit_2d: true
+      rdkit_whim_3d: true
+      zeopp_pore_descriptors: ["Di", "Df", "Dif", "ASA", "AV"]
+    params:
+      n_estimators: 1200
+      n_estimators_smoke: 200
+      max_depth: 7
+      learning_rate: 0.04
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.1
+      reg_lambda: 2.0
+      early_stopping_rounds: 50
+      tree_method: "hist"
+      n_jobs: -1
+
+  cgcnn:
+    enabled: true
+    family: "crystal_gnn"
+    display_name: "CGCNN"
+    display_name_zh: "CGCNN"
+    params:
+      hidden_dim: 128
+      edge_rbf_dim: 41
+      num_layers: 4
+      cutoff: 8.0
+      dropout: 0.05
+      lr: 1.0e-3
+      weight_decay: 1.0e-4
+
+  schnet:
+    enabled: true
+    family: "crystal_gnn"
+    display_name: "SchNet"
+    display_name_zh: "SchNet"
+    params:
+      hidden_dim: 128
+      num_filters: 128
+      num_interactions: 4
+      num_gaussians: 50
+      cutoff: 8.0
+      lr: 8.0e-4
+      weight_decay: 1.0e-5
+
+  dimenet_pp:
+    enabled: true
+    family: "crystal_gnn"
+    display_name: "DimeNet++"
+    display_name_zh: "DimeNet++"
+    params:
+      hidden_dim: 128
+      out_emb_dim: 128
+      int_emb_dim: 64
+      basis_emb_dim: 8
+      num_blocks: 3
+      num_spherical: 5
+      num_radial: 6
+      cutoff: 6.0
+      max_num_neighbors: 24
+      lr: 5.0e-4
+      weight_decay: 1.0e-5
+
+  alignn:
+    enabled: true
+    family: "crystal_gnn"
+    display_name: "ALIGNN"
+    display_name_zh: "ALIGNN"
+    params:
+      hidden_dim: 128
+      edge_dim: 64
+      triplet_dim: 32
+      num_alignn_layers: 3
+      num_gcn_layers: 2
+      cutoff: 6.0
+      max_num_neighbors: 16
+      lr: 6.0e-4
+      weight_decay: 1.0e-4
+
+  matformer:
+    enabled: true
+    family: "crystal_gnn"
+    display_name: "Matformer"
+    display_name_zh: "Matformer"
+    params:
+      hidden_dim: 192
+      num_layers: 4
+      num_heads: 4
+      num_rbf: 64
+      cutoff: 8.0
+      dropout: 0.05
+      lr: 5.0e-4
+      weight_decay: 1.0e-4
+
+  periodic_gt:
+    enabled: true
+    family: "crystal_gnn"
+    display_name: "Periodic-GT"
+    display_name_zh: "Periodic-GT（通用周期图变换器）"
+    params:
+      hidden_dim: 256
+      num_layers: 4
+      num_heads: 8
+      cutoff: 8.0
+      edge_encoding: "inv_dist"
+      readout: "global_mean"
+      dropout: 0.05
+      lr: 5.0e-4
+      weight_decay: 1.0e-4

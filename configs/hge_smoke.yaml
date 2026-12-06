@@ -1,0 +1,130 @@
+# ==============================================================================
+# HGE-Former 初步验证模式配置（RUN_MODE = "smoke"）
+# 目标：单笔记本 5~15 分钟跑通全链路并自动校验 4 项 Go/No-Go 准入判据
+# ==============================================================================
+
+run_mode: "smoke"
+seed: 42
+deterministic: false
+
+data:
+  lmdb_key: "lmdb_smoke_5k"
+  multi_pose_lmdb_key: "lmdb_multi_pose_k8"
+  num_samples: 5000
+  split_ratios: [0.8, 0.1, 0.1]
+  active_splits: ["random", "osda_scaffold"]
+  pair_group_keys: ["zeolite_code", "canonical_smiles"]
+
+graph:
+  rc_hh: 5.0
+  rc_gg: 5.0
+  rc_hg: 8.0
+  rc_gh: 8.0
+  max_neighbors_cov: 24
+  max_neighbors_hg: 48
+  use_mic_exact: true
+  min_cell_image_range: 1
+  num_atom_roles: 5
+  chem_feature_dim: 8
+
+model:
+  name: "HGEFormer"
+  hidden_dim: 256
+  num_layers: 4
+  num_heads: 8
+  ffn_multiplier: 2.67
+  num_rbf: 32
+  envelope_p: 5
+  vdw_d0: 3.4
+  vdw_eps: 0.5
+  dropout: 0.05
+  attention_dropout: 0.05
+  # 核心物理模块开关（默认开启完整 HGE-Former）
+  use_bessel_vdw: true
+  use_role_embedding: true
+  use_decoupled_attention: true
+  use_guest_readout: true
+  use_clash_gate: true
+  pool_mode: "boltzmann_gate"
+  beta_init: 0.15
+  beta_min: 0.01
+
+loss:
+  huber_delta: 5.0
+  lambda_si: 1.0
+  lambda_rank: 0.1
+  rank_margin: 1.0
+
+overfit_sanity:
+  enabled: true
+  num_samples: 64
+  steps: 120
+  batch_size: 32
+  lr: 1.0e-3
+  weight_decay: 0.0
+  dropout: 0.0
+  target_mae_osda: 0.50
+  target_r2: 0.995
+
+stage1:
+  epochs: 15
+  batch_size: 64
+  grad_accum_steps: 1
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  betas: [0.9, 0.999]
+  warmup_epochs: 2
+  max_grad_norm: 1.0
+  patience: 8
+  amp: true
+  amp_dtype: "auto"
+  num_workers: 2
+  compile_model: false
+  save_every_epoch: true
+
+stage2:
+  enabled: true
+  num_pairs: 200
+  k_poses: 5
+  k_min_subsample: 3
+  k_max_subsample: 5
+  epochs: 10
+  set_batch_size: 8
+  backbone_lr: 5.0e-5
+  head_lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  warmup_epochs: 1
+  max_grad_norm: 1.0
+  patience: 6
+  amp: true
+  amp_dtype: "auto"
+  perturb_trans_angstrom: 0.35
+  perturb_rot_deg: 12.0
+
+evaluation:
+  top_ns: [10, 25, 50]
+  lower_is_better: true
+
+go_nogo_thresholds:
+  # 判据 1：图构建与物理边界零异常
+  max_nan_ratio: 0.0
+  min_nn_dist_mean_low: 2.2
+  min_nn_dist_mean_high: 3.6
+  # 判据 2：64 样本微批量过拟合健全性测试
+  overfit_max_mae_osda: 0.50
+  overfit_min_r2: 0.995
+  # 判据 3：5,000 样本快速验证集与多构象增益
+  val_min_r2: 0.86
+  min_rel_mae_gain_vs_baseline: 0.15
+  min_rel_mae_gain_boltzmann_vs_single: 0.10
+  beta_min_valid: 0.03
+  beta_max_valid: 0.80
+  # 判据 4：VOID 与 GULP 6.2 端到端工具链校验
+  void_test_zeolite: "CHA"
+  void_test_molecules: 3
+  void_test_poses: 5
+  gulp_test_complexes: 2
+  gulp_valid_energy_min_osda: -260.0
+  gulp_valid_energy_max_osda: -40.0

@@ -1,0 +1,732 @@
+"""数据集下载、断点续传、完整性校验与离线物理微型验证集生成器。
+
+支持四大核心数据源：
+1. OSDB（Schwalbe-Koda et al., Science 2021）标准分子筛-OSDA 复合物库；
+2. Zenodo 15657107 扩展复合物与生成分子（MoLeR）外部 OOD 测试集；
+3. IZA 结构委员会官方纯硅分子筛骨架标准 CIF 库；
+4. ZeoBind（Nat. Comput. Sci. 2025）230 万虚拟季铵盐分子库。
+
+所有下载器均支持：
+- 优先复用云盘已上传的本地文件或压缩包（.tar.gz / .tgz / .zip / .gz）；
+- HTTP Range 断点续传与 MD5 / 行数完整性校验；
+- 无外网 smoke 测试场景下提供基于真实周期晶格与分子共价几何的微型离线验证集生成器。
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import math
+import os
+import shutil
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import requests
+
+from ..utils.colab_sync import atomic_save_json
+from .mic_graph_builder import compute_mic_distances
+
+PathLike = Union[str, Path]
+
+# 官方数据源端点
+ZENODO_API_TEMPLATE = "https://zenodo.org/api/records/{record_id}"
+IZA_CIF_URL_TEMPLATE = "https://europe.iza-structure.org/IZA-SC/cif/{code}.cif"
+OSDB_GITHUB_ZIP_URL = "https://github.com/learningmatter-mit/Zeolite-OSDA-Dataset/archive/refs/heads/main.zip"
+ZENODO_EXTENDED_RECORD_ID = "15657107"
+
+DEFAULT_IZA_CODES: Tuple[str, ...] = (
+    "CHA", "AEI", "MFI", "BEA", "FAU", "LTA",
+    "MOR", "FER", "STT", "AFX", "ERI", "LEV",
+    "DDR", "RTH", "GME", "KFI", "SAV", "SFW",
+)
+
+
+def compute_md5(file_path: PathLike, chunk_size: int = 8 * 1024 * 1024) -> str:
+    """流式计算文件 MD5 校验和。"""
+    h = hashlib.md5()
+    with Path(file_path).open("rb") as fh:
+        while True:
+            block = fh.read(chunk_size)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def count_file_lines(file_path: PathLike) -> int:
+    """高速统计文本或 .gz 压缩文件行数（用于验证 230 万分子库完整性）。"""
+    p = Path(file_path)
+    if not p.exists():
+        raise FileNotFoundError(f"文件不存在: {p}")
+    opener = gzip.open if p.suffix == ".gz" else open
+    count = 0
+    with opener(p, "rb") as fh:  # type: ignore[arg-type]
+        for _ in fh:
+            count += 1
+    return count
+
+
+def extract_archive(archive_path: PathLike, dest_dir: PathLike) -> Path:
+    """解压 .tar.gz / .tgz / .zip / .gz 归档至目标目录。"""
+    src = Path(archive_path)
+    dst = Path(dest_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    name = src.name.lower()
+
+    if name.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
+        with tarfile.open(src, "r:*") as tf:
+            tf.extractall(dst)
+        return dst
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(src, "r") as zf:
+            zf.extractall(dst)
+        return dst
+    if name.endswith(".gz"):
+        out_file = dst / src.stem
+        with gzip.open(src, "rb") as fin, out_file.open("wb") as fout:
+            shutil.copyfileobj(fin, fout, length=8 * 1024 * 1024)
+        return out_file
+    return src
+
+
+def download_file_resumable(
+    url: str,
+    dest_path: PathLike,
+    expected_md5: Optional[str] = None,
+    timeout: int = 60,
+    max_retries: int = 3,
+    chunk_size: int = 1024 * 1024,
+) -> Path:
+    """支持 HTTP Range 断点续传与 MD5 校验的稳健文件下载器。"""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    # 若目标文件已存在且校验通过，直接复用
+    if dest.exists() and dest.stat().st_size > 0:
+        if expected_md5 is None:
+            print(f"[downloaders] 复用已有文件: {dest}")
+            return dest
+        actual_md5 = compute_md5(dest)
+        if actual_md5.lower() == expected_md5.lower():
+            print(f"[downloaders] 复用已校验文件 (MD5 一致): {dest}")
+            return dest
+        print(f"[downloaders] 已有文件 MD5 不匹配 ({actual_md5} != {expected_md5})，重新下载。")
+        dest.unlink()
+
+    part = dest.with_suffix(dest.suffix + ".part")
+    last_err: Optional[Exception] = None
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            existing_size = part.stat().st_size if part.exists() else 0
+            headers = {"User-Agent": "ZeoHGE-Downloader/0.1"}
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
+
+            with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
+                if resp.status_code == 416 and existing_size > 0:
+                    # 断点位置已到文件末尾
+                    pass
+                else:
+                    resp.raise_for_status()
+                    is_partial = resp.status_code == 206 and existing_size > 0
+                    mode = "ab" if is_partial else "wb"
+                    with part.open(mode) as fh:
+                        for chunk in resp.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                fh.write(chunk)
+
+            if expected_md5 is not None:
+                got_md5 = compute_md5(part)
+                if got_md5.lower() != expected_md5.lower():
+                    part.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"下载文件 MD5 校验失败 ({url}): 期望 {expected_md5}，实得 {got_md5}"
+                    )
+
+            os.replace(part, dest)
+            size_mb = dest.stat().st_size / (1024 * 1024)
+            print(f"[downloaders] 下载完成: {dest.name} ({size_mb:.2f} MB)")
+            return dest
+        except Exception as exc:
+            last_err = exc
+            print(f"[downloaders] 第 {attempt}/{max_retries} 次下载失败 ({url}): {exc}")
+            if attempt < max_retries:
+                time.sleep(2.0 * attempt)
+
+    raise RuntimeError(f"文件下载失败 ({url}): {last_err}")
+
+
+def fetch_zenodo_record_files(record_id: str, timeout: int = 30) -> List[Dict[str, Any]]:
+    """查询 Zenodo REST API 获取指定记录的全部文件下载链接与官方 MD5 校验和。"""
+    api_url = ZENODO_API_TEMPLATE.format(record_id=str(record_id))
+    resp = requests.get(api_url, timeout=timeout, headers={"Accept": "application/json"})
+    resp.raise_for_status()
+    payload = resp.json()
+
+    files_info: List[Dict[str, Any]] = []
+    for item in payload.get("files", []):
+        checksum = str(item.get("checksum", ""))
+        md5_val = checksum.split(":", 1)[1] if checksum.startswith("md5:") else None
+        links = item.get("links", {})
+        dl_url = links.get("self") or links.get("download") or ""
+        files_info.append(
+            {
+                "key": str(item.get("key", "")),
+                "size": int(item.get("size", 0)),
+                "md5": md5_val,
+                "url": dl_url,
+            }
+        )
+    return files_info
+
+
+def download_zenodo_record(
+    record_id: str,
+    dest_dir: PathLike,
+    filename_substrings: Optional[Sequence[str]] = None,
+    verify_md5: bool = True,
+    extract_archives: bool = False,
+) -> List[Path]:
+    """按 Zenodo 记录 ID 自动拉取并校验文件（支持按文件名子串过滤）。"""
+    out_dir = Path(dest_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files_info = fetch_zenodo_record_files(record_id)
+    downloaded: List[Path] = []
+
+    for f in files_info:
+        fname = f["key"]
+        if filename_substrings and not any(sub.lower() in fname.lower() for sub in filename_substrings):
+            continue
+        if not f["url"]:
+            continue
+        target = out_dir / fname
+        p = download_file_resumable(
+            url=f["url"],
+            dest_path=target,
+            expected_md5=f["md5"] if verify_md5 else None,
+        )
+        if extract_archives and p.name.lower().endswith((".tar.gz", ".tgz", ".zip")):
+            extract_archive(p, out_dir)
+        downloaded.append(p)
+    return downloaded
+
+
+def download_iza_cifs(
+    iza_dir: PathLike,
+    codes: Sequence[str] = DEFAULT_IZA_CODES,
+    timeout: int = 30,
+) -> Dict[str, Path]:
+    """下载 IZA 结构委员会官方纯硅分子筛标准 CIF 文件（已存在则直接复用）。"""
+    out_dir = Path(iza_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results: Dict[str, Path] = {}
+
+    for code in codes:
+        code_upper = code.strip().upper()
+        dst = out_dir / f"{code_upper}.cif"
+        if dst.exists() and dst.stat().st_size > 100:
+            results[code_upper] = dst
+            continue
+        url = IZA_CIF_URL_TEMPLATE.format(code=code_upper)
+        try:
+            download_file_resumable(url, dst, timeout=timeout, max_retries=2)
+            results[code_upper] = dst
+        except Exception as exc:
+            print(f"[downloaders] 警告：IZA CIF {code_upper} 下载失败 ({exc})")
+    return results
+
+
+def prepare_zenodo_15657107(
+    raw_dir: PathLike,
+    existing_archive: Optional[PathLike] = None,
+    filename_substrings: Optional[Sequence[str]] = None,
+) -> List[Path]:
+    """加载或下载 Zenodo 15657107 扩展复合物与 MoLeR 生成分子 OOD 数据集。"""
+    target_dir = Path(raw_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if existing_archive is not None and Path(existing_archive).exists():
+        print(f"[downloaders] 从云盘已有归档解压 Zenodo 15657107: {existing_archive}")
+        extract_archive(existing_archive, target_dir)
+        return sorted(p for p in target_dir.rglob("*") if p.is_file())
+
+    local_archives = [
+        p for p in target_dir.iterdir()
+        if p.is_file() and p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))
+    ]
+    if local_archives:
+        for arc in local_archives:
+            extract_archive(arc, target_dir)
+        return sorted(p for p in target_dir.rglob("*") if p.is_file())
+
+    existing_data = [
+        p for p in target_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".json", ".jsonl", ".csv", ".parquet", ".cif"}
+    ]
+    if existing_data:
+        print(f"[downloaders] 检测到云盘已存在 Zenodo 15657107 数据文件 ({len(existing_data)} 个)")
+        return sorted(existing_data)
+
+    return download_zenodo_record(
+        record_id=ZENODO_EXTENDED_RECORD_ID,
+        dest_dir=target_dir,
+        filename_substrings=filename_substrings,
+        verify_md5=True,
+        extract_archives=True,
+    )
+
+
+def prepare_osdb_dataset(
+    raw_dir: PathLike,
+    existing_archive: Optional[PathLike] = None,
+    zenodo_record_id: Optional[str] = None,
+    download_url: Optional[str] = None,
+    fallback_offline_smoke: bool = False,
+    smoke_size: int = 500,
+    seed: int = 42,
+) -> Path:
+    """准备 OSDB 分子筛-OSDA 原始数据集（优先云盘复用，支持在线拉取或离线 smoke 生成）。"""
+    target_dir = Path(raw_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if existing_archive is not None and Path(existing_archive).exists():
+        print(f"[downloaders] 从已有压缩包加载 OSDB: {existing_archive}")
+        extract_archive(existing_archive, target_dir)
+        return target_dir
+
+    # 检查目录内是否已有解压或上传的数据文件
+    ready_files = [
+        p for p in target_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".json", ".jsonl", ".csv", ".parquet", ".cif"}
+    ]
+    if ready_files:
+        print(f"[downloaders] 检测到本地/云盘已存在 OSDB 数据 ({len(ready_files)} 个文件): {target_dir}")
+        return target_dir
+
+    local_archives = [
+        p for p in target_dir.iterdir()
+        if p.is_file() and p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))
+    ]
+    if local_archives:
+        for arc in local_archives:
+            extract_archive(arc, target_dir)
+        return target_dir
+
+    if zenodo_record_id:
+        download_zenodo_record(zenodo_record_id, target_dir, verify_md5=True, extract_archives=True)
+        return target_dir
+
+    url = download_url or OSDB_GITHUB_ZIP_URL
+    try:
+        zip_path = download_file_resumable(url, target_dir / "osdb_archive.zip")
+        extract_archive(zip_path, target_dir)
+        return target_dir
+    except Exception as exc:
+        if fallback_offline_smoke:
+            print(f"[downloaders] 在线下载不可用 ({exc})，生成物理微型离线 smoke 验证集...")
+            return generate_offline_smoke_dataset(target_dir / "offline_smoke_osdb", num_samples=smoke_size, seed=seed)
+        raise
+
+
+def prepare_zeobind_library(
+    raw_dir: PathLike,
+    existing_file: Optional[PathLike] = None,
+    download_url: Optional[str] = None,
+    zenodo_record_id: Optional[str] = None,
+    expected_min_lines: int = 1000,
+    fallback_offline_smoke: bool = False,
+    smoke_size: int = 2000,
+) -> Path:
+    """准备 ZeoBind 230 万虚拟季铵盐分子库并校验文件行数。"""
+    target_dir = Path(raw_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    candidate: Optional[Path] = None
+    if existing_file is not None and Path(existing_file).exists():
+        candidate = Path(existing_file)
+    else:
+        for ext in ("*.parquet", "*.csv", "*.smi", "*.txt", "*.csv.gz", "*.smi.gz"):
+            found = sorted(target_dir.glob(ext))
+            if found:
+                candidate = found[0]
+                break
+
+    if candidate is None:
+        archives = [
+            p for p in target_dir.iterdir()
+            if p.is_file() and p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))
+        ]
+        if archives:
+            extract_archive(archives[0], target_dir)
+            for ext in ("*.parquet", "*.csv", "*.smi", "*.txt"):
+                found = sorted(target_dir.rglob(ext))
+                if found:
+                    candidate = found[0]
+                    break
+
+    if candidate is None and zenodo_record_id:
+        files = download_zenodo_record(zenodo_record_id, target_dir, verify_md5=True, extract_archives=True)
+        if files:
+            candidate = files[0]
+
+    if candidate is None and download_url:
+        fname = download_url.rstrip("/").split("/")[-1] or "zeobind_2m.csv.gz"
+        candidate = download_file_resumable(download_url, target_dir / fname)
+
+    if candidate is None:
+        if fallback_offline_smoke:
+            print("[downloaders] 未检测到在线 ZeoBind 库，生成微型离线虚拟季铵盐库用于 smoke 验证...")
+            return generate_offline_zeobind_smoke_smiles(
+                target_dir / "zeobind_smoke.csv", num_molecules=smoke_size
+            )
+        raise FileNotFoundError(
+            f"未在 {target_dir} 找到 ZeoBind 230 万分子库文件。请将其上传至云盘 raw_data/zeobind_2m/ "
+            "或提供 download_url / zenodo_record_id。"
+        )
+
+    if candidate.suffix.lower() in {".csv", ".smi", ".txt", ".gz"}:
+        n_lines = count_file_lines(candidate)
+        print(f"[downloaders] ZeoBind 分子库校验通过: {candidate.name} (总行数={n_lines:,})")
+        if n_lines < expected_min_lines:
+            print(f"[downloaders] 警告：行数 {n_lines} 低于预期最小行数 {expected_min_lines}。")
+    else:
+        size_mb = candidate.stat().st_size / (1024 * 1024)
+        print(f"[downloaders] ZeoBind 分子库就绪: {candidate.name} ({size_mb:.1f} MB)")
+    return candidate
+
+
+# ==============================================================================
+# 基于真实周期晶格与共价分子几何的微型离线验证集生成器（供无外网 smoke / 单测使用）
+# ==============================================================================
+
+# 12 种代表性分子筛骨架几何模板（采用真实 IZA 孔笼单胞尺度，保证跨界距离处于 2.2~3.6 Å 物理区间）
+_OFFLINE_ZEOLITE_SPECS: List[Dict[str, Any]] = [
+    {"code": "CHA", "cell": [13.68, 13.68, 14.77], "cage_r": 4.25, "n_si": 18},
+    {"code": "AEI", "cell": [13.68, 12.61, 14.20], "cage_r": 4.15, "n_si": 18},
+    {"code": "LTA", "cell": [12.32, 12.32, 12.32], "cage_r": 4.30, "n_si": 16},
+    {"code": "STT", "cell": [13.20, 12.60, 12.80], "cage_r": 4.05, "n_si": 16},
+    {"code": "AFX", "cell": [13.67, 13.67, 13.90], "cage_r": 4.25, "n_si": 18},
+    {"code": "ERI", "cell": [13.27, 13.27, 13.50], "cage_r": 4.10, "n_si": 16},
+    {"code": "LEV", "cell": [13.16, 13.16, 12.80], "cage_r": 4.00, "n_si": 16},
+    {"code": "MFI", "cell": [14.80, 13.80, 13.14], "cage_r": 4.20, "n_si": 20},
+    {"code": "BEA", "cell": [12.63, 12.63, 13.60], "cage_r": 4.15, "n_si": 18},
+    {"code": "MOR", "cell": [13.80, 13.20, 12.60], "cage_r": 4.05, "n_si": 16},
+    {"code": "FER", "cell": [12.80, 12.40, 12.20], "cage_r": 3.95, "n_si": 16},
+    {"code": "RTH", "cell": [12.50, 12.40, 12.60], "cage_r": 4.05, "n_si": 16},
+]
+
+# 20 种跨不同母核骨架的真实季铵盐模板剂（包含含氧吗啉/羟乙基季铵盐以严格验证氧原子切分）
+_OFFLINE_OSDA_TEMPLATES: List[Dict[str, Any]] = [
+    {"name": "TMAda+", "smiles": "C[N+](C)(C)C12CC3CC(CC(C3)C1)C2", "n_c": 13, "has_o": False, "radius": 2.65, "ring": True},
+    {"name": "DM35DMP+", "smiles": "CC1CC(C)C[N+](C)(C)C1", "n_c": 9, "has_o": False, "radius": 2.35, "ring": True},
+    {"name": "TEA+", "smiles": "CC[N+](CC)(CC)CC", "n_c": 8, "has_o": False, "radius": 2.20, "ring": False},
+    {"name": "TPA+", "smiles": "CCC[N+](CCC)(CCC)CCC", "n_c": 12, "has_o": False, "radius": 2.70, "ring": False},
+    {"name": "TBA+", "smiles": "CCCC[N+](CCCC)(CCCC)CCCC", "n_c": 16, "has_o": False, "radius": 3.05, "ring": False},
+    {"name": "DMMorph+", "smiles": "C[N+]1(C)CCOCC1", "n_c": 6, "has_o": True, "radius": 2.05, "ring": True},
+    {"name": "DEMorph+", "smiles": "CC[N+]1(CC)CCOCC1", "n_c": 8, "has_o": True, "radius": 2.28, "ring": True},
+    {"name": "CholineEt+", "smiles": "CC[N+](CC)(CC)CCO", "n_c": 8, "has_o": True, "radius": 2.25, "ring": False},
+    {"name": "MePyrrol+", "smiles": "C[N+]1(C)CCCC1", "n_c": 6, "has_o": False, "radius": 1.98, "ring": True},
+    {"name": "EtPyrrol+", "smiles": "CC[N+]1(CC)CCCC1", "n_c": 8, "has_o": False, "radius": 2.22, "ring": True},
+    {"name": "MePip+", "smiles": "C[N+]1(C)CCCCC1", "n_c": 7, "has_o": False, "radius": 2.12, "ring": True},
+    {"name": "EtPip+", "smiles": "CC[N+]1(CC)CCCCC1", "n_c": 9, "has_o": False, "radius": 2.34, "ring": True},
+    {"name": "Spiro55+", "smiles": "C1CC[N+]2(C1)CCCC2", "n_c": 8, "has_o": False, "radius": 2.25, "ring": True},
+    {"name": "Spiro66+", "smiles": "C1CCC[N+]2(C1)CCCCC2", "n_c": 10, "has_o": False, "radius": 2.48, "ring": True},
+    {"name": "MeQuinucl+", "smiles": "C[N+]12CCC(CC1)CC2", "n_c": 8, "has_o": False, "radius": 2.26, "ring": True},
+    {"name": "EtQuinucl+", "smiles": "CC[N+]12CCC(CC1)CC2", "n_c": 9, "has_o": False, "radius": 2.38, "ring": True},
+    {"name": "DMImid+", "smiles": "Cn1cc[n+](C)c1", "n_c": 5, "has_o": False, "radius": 1.88, "ring": True},
+    {"name": "EMImid+", "smiles": "CCn1cc[n+](C)c1", "n_c": 6, "has_o": False, "radius": 2.04, "ring": True},
+    {"name": "BnTMA+", "smiles": "C[N+](C)(C)Cc1ccccc1", "n_c": 10, "has_o": False, "radius": 2.52, "ring": True},
+    {"name": "HOPrPip+", "smiles": "C[N+]1(CCCO)CCCCC1", "n_c": 9, "has_o": True, "radius": 2.42, "ring": True},
+]
+
+
+def _build_physical_zeolite_cage_atoms(
+    cell_lengths: Sequence[float],
+    n_si: int,
+    cage_r: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """在周期性晶胞壁上构造满足真实 Si-O 键长 (~1.61 Å) 与中心孔笼空腔的硅氧骨架。"""
+    a, b, c = [float(x) for x in cell_lengths]
+    cell = np.diag([a, b, c]).astype(np.float64)
+    center = np.array([0.5 * a, 0.5 * b, 0.5 * c], dtype=np.float64)
+
+    # 在笼壁球壳上以黄金螺旋均匀排布 Si 原子，留出半径 >= cage_r + 1.45 Å 的物理孔壁
+    shell_r = min(cage_r + 1.45, 0.46 * min(a, b, c))
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+    si_coords = []
+    for k in range(n_si):
+        y = 1.0 - (2.0 * (k + 0.5) / n_si)
+        r_xy = math.sqrt(max(1.0 - y * y, 0.0))
+        theta = golden_angle * k
+        pt = center + shell_r * np.array([math.cos(theta) * r_xy, y, math.sin(theta) * r_xy])
+        si_coords.append(pt)
+    si_coords_arr = np.asarray(si_coords, dtype=np.float64)
+
+    # 在每个 Si 周围沿笼壁切向按精确 Si-O 键长 (1.61 Å) 放置 2 个桥氧（严格满足 SiO2 计量且不穿入孔腔）
+    o_coords = []
+    dmat, vecmat = compute_mic_distances(si_coords_arr, cell, image_range=1)
+    max_safe_r = 0.48 * min(a, b, c)
+    for i in range(n_si):
+        si_pt = si_coords_arr[i]
+        radial = si_pt - center
+        rn = float(np.linalg.norm(radial))
+        radial = radial / rn if rn > 1e-6 else np.array([1.0, 0.0, 0.0])
+
+        nbrs = np.argsort(dmat[i])[1:3]
+        for j in nbrs:
+            bond_dir = vecmat[i, int(j)]
+            # 投影到球壳切平面并微量外倾，保证 ||O - Si|| == 1.61 Å 且 ||O - center|| <= max_safe_r
+            tang = bond_dir - float(np.dot(bond_dir, radial)) * radial
+            tn = float(np.linalg.norm(tang))
+            if tn < 1e-6:
+                ref = np.array([1.0, 0.0, 0.0]) if abs(radial[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+                tang = np.cross(radial, ref)
+                tn = float(np.linalg.norm(tang))
+            tang = tang / max(tn, 1e-6)
+            o_pt = si_pt + 1.61 * tang
+            # 若距笼心仍略超安全半径，仅沿切向回拉保持 d(Si, O) = 1.61 Å
+            if float(np.linalg.norm(o_pt - center)) > max_safe_r:
+                o_dir = 0.92 * tang - 0.39 * radial
+                o_dir /= max(float(np.linalg.norm(o_dir)), 1e-6)
+                o_pt = si_pt + 1.61 * o_dir
+            o_coords.append(o_pt)
+    o_coords_arr = np.asarray(o_coords, dtype=np.float64)
+
+    z = np.concatenate([np.full(n_si, 14, dtype=np.int64), np.full(2 * n_si, 8, dtype=np.int64)])
+    pos = np.vstack([si_coords_arr, o_coords_arr])
+    return z, pos, cell
+
+
+def _build_physical_guest_atoms(
+    tmpl: Dict[str, Any],
+    center: np.ndarray,
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """构建具真实共价键长（C-N=1.49 Å, C-C=1.53 Å, C-O=1.43 Å, C-H=1.09 Å）的季铵盐三维坐标。"""
+    n_c = int(tmpl["n_c"])
+    has_o = bool(tmpl["has_o"])
+
+    z_list: List[int] = [7]  # 中心季铵 N+
+    coords: List[np.ndarray] = [np.zeros(3, dtype=np.float64)]
+
+    # 四面体方向挂接 4 个 alpha-C（严格形成四配位 N+）
+    tet_dirs = np.array(
+        [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]], dtype=np.float64
+    )
+    tet_dirs /= np.linalg.norm(tet_dirs, axis=1, keepdims=True)
+    alpha_c_indices = []
+    for k in range(4):
+        z_list.append(6)
+        coords.append(1.49 * tet_dirs[k])
+        alpha_c_indices.append(len(z_list) - 1)
+
+    # 其余碳骨架沿四面体支链向外生长（C-C = 1.53 Å），按成环/折链规则保持真实分子紧凑尺寸
+    rem_c = max(0, n_c - 4)
+    branch_tips = list(alpha_c_indices)
+    branch_dirs = list(tet_dirs)
+    max_heavy_r = min(float(tmpl["radius"]) - 0.35, 2.55)
+    for k in range(rem_c):
+        b = k % 4
+        parent_pos = coords[branch_tips[b]]
+        p_norm = float(np.linalg.norm(parent_pos))
+        jitter = rng.normal(0.0, 0.35, size=3)
+        if p_norm > max_heavy_r * 0.72:
+            # 沿球壳切向与向内方向折回成环/折叠，既严格维持 C-C = 1.53 Å 又保持合理孔笼尺寸
+            radial = parent_pos / max(p_norm, 1e-6)
+            tangent = np.cross(radial, branch_dirs[(b + 1) % 4] + jitter)
+            t_norm = float(np.linalg.norm(tangent))
+            tangent = tangent / t_norm if t_norm > 1e-6 else np.array([1.0, 0.0, 0.0])
+            d_vec = 0.80 * tangent - 0.60 * radial
+        else:
+            d_vec = branch_dirs[b] + jitter
+            if tmpl["ring"]:
+                inward = -parent_pos / max(p_norm, 1e-6)
+                d_vec = 0.60 * d_vec + 0.40 * inward
+        d_vec /= max(np.linalg.norm(d_vec), 1e-6)
+        z_list.append(6)
+        coords.append(parent_pos + 1.53 * d_vec)
+        branch_tips[b] = len(z_list) - 1
+        branch_dirs[b] = d_vec
+
+    # 含氧 OSDA 附加氧官能团（C-O = 1.43 Å，测试主客体氧原子精准切分）
+    if has_o:
+        parent_pos = coords[branch_tips[0]]
+        p_norm = float(np.linalg.norm(parent_pos))
+        radial = parent_pos / max(p_norm, 1e-6)
+        d_vec = np.cross(radial, np.array([0.0, 0.0, 1.0])) + np.array([0.1, 0.2, 0.1])
+        d_vec /= max(np.linalg.norm(d_vec), 1e-6)
+        z_list.append(8)
+        coords.append(parent_pos + 1.43 * d_vec)
+
+    # 为每个重碳/氧原子附加代表性氢原子（C-H = 1.09 Å，沿切向微倾避免过度外伸）
+    heavy_end = len(z_list)
+    for idx in range(1, heavy_end):
+        p = coords[idx]
+        p_norm = float(np.linalg.norm(p))
+        radial = p / max(p_norm, 1e-6)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(radial[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+        tang = np.cross(radial, ref)
+        tang /= max(np.linalg.norm(tang), 1e-6)
+        h_dir = 0.55 * radial + 0.835 * tang
+        h_dir /= max(np.linalg.norm(h_dir), 1e-6)
+        z_list.append(1)
+        coords.append(p + 1.09 * h_dir)
+
+    g_pos = np.asarray(coords, dtype=np.float64)
+    g_pos -= g_pos.mean(axis=0, keepdims=True)
+
+    # 随机正交旋转矩阵
+    q_mat, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    if np.linalg.det(q_mat) < 0:
+        q_mat[:, 0] *= -1.0
+    g_pos = g_pos @ q_mat.T + center + rng.uniform(-0.25, 0.25, size=3)
+    return np.asarray(z_list, dtype=np.int64), g_pos
+
+
+def _compute_proxy_dreiding_energy(
+    z_host: np.ndarray,
+    z_guest: np.ndarray,
+    hg_dist: np.ndarray,
+    has_o: bool,
+    n_c: int,
+) -> float:
+    """基于真实跨界 MIC 距离计算 Dreiding 风格 12-6 vdW + 静电代理结合能 (kJ/mol OSDA)。"""
+    # 典型跨界平衡距离 r0 ≈ 3.45 Å，阱深 eps ≈ 0.42 kJ/mol（每对主客体原子）
+    r0 = 3.45
+    d_safe = np.clip(hg_dist, 1.35, 12.0)
+    ratio = r0 / d_safe
+    r6 = ratio ** 6
+    r12 = r6 * r6
+    # 有界保护防止离线测试极端值溢出
+    lj_pair = 0.36 * (np.minimum(r12, 80.0) - 2.0 * r6)
+    e_vdw = float(np.sum(lj_pair))
+
+    # 季铵 N+ 与骨架桥氧 O^- 静电吸引项
+    n_mask = z_guest == 7
+    o_mask = z_host == 8
+    e_elec = 0.0
+    if np.any(n_mask) and np.any(o_mask):
+        d_no = np.clip(hg_dist[np.ix_(o_mask, n_mask)], 2.0, 10.0)
+        e_elec = -18.0 * float(np.sum(1.0 / d_no))
+
+    # 含氧极性客体与碳链熵微调
+    e_polar = -6.5 if has_o else 0.0
+    e_total = e_vdw + e_elec + e_polar - 1.2 * n_c
+    return float(np.clip(e_total, -240.0, 60.0))
+
+
+def generate_offline_smoke_dataset(
+    output_dir: PathLike,
+    num_samples: int = 500,
+    seed: int = 42,
+) -> Path:
+    """生成基于真实周期晶格与共价几何的离线微型验证集（供无外网 smoke 单测）。
+
+    输出目录包含:
+      - manifest.jsonl（含全部样本坐标、晶格、SMILES、双单位结合能与配对元数据）
+      - summary.json（统计摘要）
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "manifest.jsonl"
+    rng = np.random.default_rng(seed)
+
+    # 缓存基础纯硅骨架以加速批量生成
+    base_hosts = {
+        spec["code"]: _build_physical_zeolite_cage_atoms(spec["cell"], spec["n_si"], spec["cage_r"])
+        for spec in _OFFLINE_ZEOLITE_SPECS
+    }
+
+    with manifest_path.open("w", encoding="utf-8") as fh:
+        for idx in range(num_samples):
+            z_spec = _OFFLINE_ZEOLITE_SPECS[idx % len(_OFFLINE_ZEOLITE_SPECS)]
+            o_tmpl = _OFFLINE_OSDA_TEMPLATES[(idx * 7 + idx // len(_OFFLINE_ZEOLITE_SPECS)) % len(_OFFLINE_OSDA_TEMPLATES)]
+
+            z_host, pos_host, cell = base_hosts[z_spec["code"]]
+            # 对骨架施加微小热振动（0.03 Å）模拟不同复合物弛豫呼吸
+            pos_host_j = pos_host + rng.normal(0.0, 0.03, size=pos_host.shape)
+            cage_center = 0.5 * np.diag(cell)
+            z_guest, pos_guest = _build_physical_guest_atoms(o_tmpl, cage_center, rng)
+
+            z_all = np.concatenate([z_host, z_guest])
+            pos_all = np.vstack([pos_host_j, pos_guest])
+
+            dist, _ = compute_mic_distances(pos_all, cell, image_range=1)
+            nh = z_host.shape[0]
+            hg_dist = dist[:nh, nh:]
+            e_osda = _compute_proxy_dreiding_energy(
+                z_host, z_guest, hg_dist, has_o=o_tmpl["has_o"], n_c=o_tmpl["n_c"]
+            )
+            n_si = int(z_spec["n_si"])
+            n_osda = 1
+            e_si = (float(n_osda) / float(n_si)) * e_osda
+
+            rec = {
+                "sample_id": f"smoke_{idx:06d}",
+                "zeolite_code": z_spec["code"],
+                "smiles": o_tmpl["smiles"],
+                "osda_name": o_tmpl["name"],
+                "n_osda": n_osda,
+                "n_si": n_si,
+                "binding_energy_osda": round(e_osda, 4),
+                "binding_energy_si": round(e_si, 6),
+                "z": z_all.tolist(),
+                "pos": np.round(pos_all, 5).tolist(),
+                "cell": np.round(cell, 5).tolist(),
+            }
+            fh.write(json.dumps(rec) + "\n")
+
+    atomic_save_json(
+        out_dir / "summary.json",
+        {
+            "num_samples": num_samples,
+            "num_zeolites": len(_OFFLINE_ZEOLITE_SPECS),
+            "num_osdas": len(_OFFLINE_OSDA_TEMPLATES),
+            "seed": seed,
+            "manifest": str(manifest_path),
+        },
+    )
+    print(f"[downloaders] 已生成物理微型离线验证集: {manifest_path} ({num_samples} 样本)")
+    return manifest_path
+
+
+def generate_offline_zeobind_smoke_smiles(
+    output_csv: PathLike,
+    num_molecules: int = 2000,
+    seed: int = 42,
+) -> Path:
+    """生成用于离线 smoke 筛选流程单测的合法虚拟季铵盐 SMILES 表格。"""
+    out_p = Path(output_csv)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+
+    alkyls = ["C", "CC", "CCC", "CCCC", "CC(C)C", "C1CCC1", "C1CCCC1", "CCO", "CCOC"]
+    rings = [
+        "C1CC[N+]({r1})({r2})CC1",
+        "C1C[N+]({r1})({r2})CC1",
+        "C1COCC[N+]1({r1}){r2}",
+        "CC1CC(C)C[N+]({r1})({r2})C1",
+        "C1CCC[N+]2(C1)CCCC2",
+        "C[N+]({r1})({r2})C12CC3CC(CC(C3)C1)C2",
+    ]
+    rows: List[str] = ["mol_id,smiles"]
+    for i in range(num_molecules):
+        if i % 3 == 0:
+            r1, r2, r3, r4 = rng.choice(alkyls, size=4)
+            smi = f"{r1}[N+]({r2})({r3}){r4}"
+        else:
+            tmpl = str(rng.choice(rings))
+            r1, r2 = rng.choice(alkyls[:5], size=2)
+            smi = tmpl.format(r1=r1, r2=r2)
+        rows.append(f"ZB_SMOKE_{i:06d},{smi}")
+
+    out_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    print(f"[downloaders] 已生成离线虚拟季铵盐测试库: {out_p} ({num_molecules} 条)")
+    return out_p

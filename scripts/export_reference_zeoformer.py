@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""开发期数据字段对齐转换工具（仅用于解析 Zenodo 15696430 / 15657107 与 OSDB 原始表）。
+
+用途边界声明：
+- 本脚本仅作为开发阶段读取公开数据集字段、统一列名与能量单位的预处理工具，
+  严禁被 src/models/ 中的任何模型模块导入或依赖。
+- 输出为 ZeoHGE 统一中间清单格式（JSONL），供后续 MICGraphBuilder 与 LMDB 管线读取。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pickle
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import pandas as pd
+
+EV_TO_KJ_MOL = 96.48533212
+
+# 公开数据集中常见的多套列名同义词映射
+FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "sample_id": ("sample_id", "id", "uid", "complex_id", "index", "name"),
+    "zeolite_code": ("zeolite_code", "zeolite", "framework", "iza_code", "topology", "zeo"),
+    "smiles": ("smiles", "osda_smiles", "canonical_smiles", "ligand_smiles", "guest_smiles", "InChI_SMILES"),
+    "binding_energy_osda": (
+        "binding_energy_osda",
+        "binding_osda",
+        "E_bind_osda",
+        "binding_energy",
+        "templating_energy",
+        "Binding (OSDA)",
+        "energy_osda",
+        "target",
+    ),
+    "binding_energy_si": (
+        "binding_energy_si",
+        "binding_si",
+        "E_bind_si",
+        "Binding (SiO2)",
+        "energy_si",
+    ),
+    "n_osda": ("n_osda", "loading", "num_osda", "osda_loading", "Loading"),
+    "n_si": ("n_si", "num_si", "n_t_atoms", "si_count"),
+    "cif_path": ("cif_path", "structure_path", "file", "cif_file", "filename"),
+    "cif_str": ("cif_str", "cif", "structure_cif", "cif_string"),
+}
+
+
+def _pick_first(row: Dict[str, Any], aliases: Tuple[str, ...]) -> Any:
+    for key in aliases:
+        if key in row and row[key] is not None:
+            val = row[key]
+            if isinstance(val, float) and math.isnan(val):
+                continue
+            if isinstance(val, str) and not val.strip():
+                continue
+            return val
+    return None
+
+
+def _iter_raw_records(input_path: Path) -> Iterable[Dict[str, Any]]:
+    """支持读取 CSV / TSV / Parquet / JSON / JSONL / Pickle 格式的原始数据集表。"""
+    if input_path.is_dir():
+        candidates = sorted(
+            p for p in input_path.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".jsonl", ".json", ".csv", ".parquet", ".pkl"}
+        )
+        if not candidates:
+            raise FileNotFoundError(f"目录内未发现可解析的数据表文件: {input_path}")
+        for fp in candidates:
+            yield from _iter_raw_records(fp)
+        return
+
+    suffix = input_path.suffix.lower()
+    if suffix == ".jsonl":
+        with input_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    yield json.loads(line)
+    elif suffix == ".json":
+        with input_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    yield item
+        elif isinstance(data, dict):
+            # 兼容 {sample_id: {...}} 字典结构
+            for k, v in data.items():
+                if isinstance(v, dict):
+                    rec = dict(v)
+                    rec.setdefault("sample_id", str(k))
+                    yield rec
+    elif suffix in {".csv", ".tsv"}:
+        sep = "\t" if suffix == ".tsv" else ","
+        df = pd.read_csv(input_path, sep=sep)
+        for rec in df.to_dict(orient="records"):
+            yield rec
+    elif suffix == ".parquet":
+        df = pd.read_parquet(input_path)
+        for rec in df.to_dict(orient="records"):
+            yield rec
+    elif suffix in {".pkl", ".pickle"}:
+        with input_path.open("rb") as fh:
+            obj = pickle.load(fh)
+        if isinstance(obj, pd.DataFrame):
+            for rec in obj.to_dict(orient="records"):
+                yield rec
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict):
+                    yield item
+    else:
+        raise ValueError(f"不支持的原始数据后缀: {suffix}")
+
+
+def convert_records(
+    input_path: Path,
+    output_jsonl: Path,
+    cif_dir: Optional[Path] = None,
+    energy_unit: str = "kj_mol",
+    max_records: Optional[int] = None,
+) -> Dict[str, Any]:
+    """将外部原始数据表标准化对齐为 ZeoHGE 统一 JSONL 清单。"""
+    scale = EV_TO_KJ_MOL if energy_unit.lower() == "ev" else 1.0
+    output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+
+    # 若提供了 CIF 目录，预索引文件名以便按 sample_id 关联
+    cif_index: Dict[str, str] = {}
+    if cif_dir is not None and cif_dir.exists():
+        for cp in cif_dir.rglob("*.cif"):
+            cif_index[cp.stem] = str(cp.resolve())
+            cif_index[cp.name] = str(cp.resolve())
+
+    total_read = 0
+    written = 0
+    skipped = 0
+    zeolites_seen = set()
+
+    with output_jsonl.open("w", encoding="utf-8") as fout:
+        for idx, raw in enumerate(_iter_raw_records(input_path)):
+            if max_records is not None and written >= max_records:
+                break
+            total_read += 1
+
+            sid = str(_pick_first(raw, FIELD_ALIASES["sample_id"]) or f"rec_{idx:07d}")
+            zeo = str(_pick_first(raw, FIELD_ALIASES["zeolite_code"]) or "").strip().upper()
+            smi = str(_pick_first(raw, FIELD_ALIASES["smiles"]) or "").strip()
+
+            e_osda_raw = _pick_first(raw, FIELD_ALIASES["binding_energy_osda"])
+            e_si_raw = _pick_first(raw, FIELD_ALIASES["binding_energy_si"])
+            n_osda_raw = _pick_first(raw, FIELD_ALIASES["n_osda"])
+            n_si_raw = _pick_first(raw, FIELD_ALIASES["n_si"])
+
+            e_osda = float(e_osda_raw) * scale if e_osda_raw is not None else None
+            e_si = float(e_si_raw) * scale if e_si_raw is not None else None
+            n_osda = float(n_osda_raw) if n_osda_raw is not None else None
+            n_si = float(n_si_raw) if n_si_raw is not None else None
+
+            # 尝试在双单位之间互推补全
+            if e_osda is None and e_si is not None and n_osda and n_si:
+                e_osda = e_si * (n_si / n_osda)
+            if e_si is None and e_osda is not None and n_osda and n_si:
+                e_si = e_osda * (n_osda / n_si)
+
+            if not zeo or not smi or (e_osda is not None and not math.isfinite(e_osda)):
+                skipped += 1
+                continue
+
+            cif_str = _pick_first(raw, FIELD_ALIASES["cif_str"])
+            cif_path_val = _pick_first(raw, FIELD_ALIASES["cif_path"])
+            resolved_cif_path = None
+            if cif_path_val is not None:
+                cand = Path(str(cif_path_val))
+                if cand.exists():
+                    resolved_cif_path = str(cand.resolve())
+                elif str(cif_path_val) in cif_index:
+                    resolved_cif_path = cif_index[str(cif_path_val)]
+                elif cand.name in cif_index:
+                    resolved_cif_path = cif_index[cand.name]
+            elif sid in cif_index:
+                resolved_cif_path = cif_index[sid]
+
+            aligned: Dict[str, Any] = {
+                "sample_id": sid,
+                "zeolite_code": zeo,
+                "smiles": smi,
+                "binding_energy_osda": e_osda,
+                "binding_energy_si": e_si,
+                "n_osda": n_osda,
+                "n_si": n_si,
+            }
+            if resolved_cif_path is not None:
+                aligned["cif_path"] = resolved_cif_path
+            if cif_str is not None:
+                aligned["cif_str"] = str(cif_str)
+            # 透传预解析坐标字典字段（若存在）
+            for arr_key in ("z", "pos", "cell"):
+                if arr_key in raw:
+                    aligned[arr_key] = raw[arr_key]
+
+            fout.write(json.dumps(aligned, ensure_ascii=False) + "\n")
+            zeolites_seen.add(zeo)
+            written += 1
+
+    stats = {
+        "input": str(input_path),
+        "output": str(output_jsonl),
+        "total_read": total_read,
+        "written": written,
+        "skipped": skipped,
+        "unique_zeolites": len(zeolites_seen),
+    }
+    print(
+        f"[export_reference] 对齐完成: 读取 {total_read} 条, 输出 {written} 条, "
+        f"跳过 {skipped} 条, 覆盖分子筛拓扑 {len(zeolites_seen)} 种 -> {output_jsonl}"
+    )
+    return stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="将 Zenodo 15696430 / 15657107 / OSDB 原始字段统一对齐至 ZeoHGE JSONL 清单"
+    )
+    parser.add_argument("--input", required=True, type=Path, help="原始数据文件或目录路径")
+    parser.add_argument("--output", required=True, type=Path, help="输出的标准化 JSONL 路径")
+    parser.add_argument("--cif-dir", default=None, type=Path, help="可选：存放 CIF 结构的目录")
+    parser.add_argument(
+        "--energy-unit",
+        choices=["kj_mol", "ev"],
+        default="kj_mol",
+        help="原始结合能单位（默认 kj_mol；若为 ev 则自动乘以 96.4853 换算）",
+    )
+    parser.add_argument("--max-records", default=None, type=int, help="可选：限制最大导出条数")
+    args = parser.parse_args()
+
+    convert_records(
+        input_path=args.input,
+        output_jsonl=args.output,
+        cif_dir=args.cif_dir,
+        energy_unit=args.energy_unit,
+        max_records=args.max_records,
+    )
+
+
+if __name__ == "__main__":
+    main()
