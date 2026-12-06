@@ -92,7 +92,7 @@ def capture_rng_state() -> Dict[str, Any]:
 
 
 def restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
-    """从断点字典恢复全部随机状态。"""
+    """从断点字典恢复全部随机状态（强制将 RNG ByteTensor 留在 CPU，兼容 GPU map_location）。"""
     if not state:
         return
     if "python" in state:
@@ -100,10 +100,17 @@ def restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
     if "numpy" in state:
         np.random.set_state(state["numpy"])
     if "torch_cpu" in state:
-        torch.set_rng_state(state["torch_cpu"])
+        cpu_state = state["torch_cpu"]
+        if isinstance(cpu_state, torch.Tensor):
+            cpu_state = cpu_state.detach().to(device="cpu", dtype=torch.uint8)
+        torch.set_rng_state(cpu_state)
     if "torch_cuda" in state and torch.cuda.is_available():
         try:
-            torch.cuda.set_rng_state_all(state["torch_cuda"])
+            cuda_states = [
+                t.detach().to(device="cpu", dtype=torch.uint8) if isinstance(t, torch.Tensor) else t
+                for t in state["torch_cuda"]
+            ]
+            torch.cuda.set_rng_state_all(cuda_states)
         except Exception:
             pass
 
