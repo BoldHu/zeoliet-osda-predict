@@ -363,7 +363,10 @@ class Stage2EnsembleTrainer:
         if not ckpt_p.exists():
             raise FileNotFoundError(f"Stage 1 权重文件不存在: {ckpt_p}")
 
-        ckpt = torch.load(ckpt_p, map_location=self.device)
+        try:
+            ckpt = torch.load(ckpt_p, map_location=self.device, weights_only=False)
+        except TypeError:
+            ckpt = torch.load(ckpt_p, map_location=self.device)
         state_dict = ckpt.get("model_state_dict", ckpt)
         incompatible = _unwrap_model(self.model).load_state_dict(state_dict, strict=False)
         self.logger.info(
@@ -399,7 +402,10 @@ class Stage2EnsembleTrainer:
         if target is None or not target.exists():
             return False
 
-        ckpt = torch.load(target, map_location=self.device)
+        try:
+            ckpt = torch.load(target, map_location=self.device, weights_only=False)
+        except TypeError:
+            ckpt = torch.load(target, map_location=self.device)
         _unwrap_model(self.model).load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])

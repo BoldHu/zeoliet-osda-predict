@@ -491,7 +491,10 @@ class Stage1Trainer:
         if target is None or not target.exists():
             return False
 
-        ckpt = torch.load(target, map_location=self.device)
+        try:
+            ckpt = torch.load(target, map_location=self.device, weights_only=False)
+        except TypeError:
+            ckpt = torch.load(target, map_location=self.device)
         _unwrap_model(self.model).load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
