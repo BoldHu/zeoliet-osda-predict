@@ -159,9 +159,13 @@ def generate_dreiding_gin(
         # 周期骨架严禁强行注入 molmec，防止无限共价骨架跨边界被误判为断键分子
         kw = [k for k in kw if k != "molmec"]
     else:
+        # 气相孤立 OSDA 置于 40x40x40 Å 定容真空超胞中按标准 cell+frac 弛豫：
+        # 周期镜像间距 > 30 Å >> Dreiding 截断半径，物理上与无限真空严格等价，
+        # 且完全规避 GULP 6.2 非周期 cartesian 输入块解析报错
         kw = [k for k in kw if k not in ("conp", "conv", "prop", "molmec")]
+        kw.append("conv")
     if not kw:
-        kw = ["opti"]
+        kw = ["opti", "conv"] if not is_periodic else ["opti"]
     if "opti" not in kw and "single" not in kw:
         kw.insert(0, "opti")
 
@@ -198,10 +202,16 @@ def generate_dreiding_gin(
             lines.append(f"{sp:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
     else:
         centered = pos - pos.mean(axis=0, keepdims=True)
-        lines.append("cartesian")
-        for zi, cc in zip(z, centered):
+        # 动态确保真空盒边长 >= 40 Å 且至少比分子跨度大 28 Å
+        span = float(np.max(np.ptp(centered, axis=0))) if centered.shape[0] > 1 else 4.0
+        box_l = max(40.0, span + 28.0)
+        frac = ((centered + 0.5 * box_l) / box_l) % 1.0
+        lines.append("cell")
+        lines.append(f"{box_l:.6f} {box_l:.6f} {box_l:.6f} 90.0000 90.0000 90.0000")
+        lines.append("frac")
+        for zi, fc in zip(z, frac):
             sp = DREIDING_SPECIES_MAP.get(int(zi), Z_TO_SYMBOL.get(int(zi), "C_3"))
-            lines.append(f"{sp:<4s} core {cc[0]:.6f} {cc[1]:.6f} {cc[2]:.6f}")
+            lines.append(f"{sp:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
 
     lib_stem = force_field_lib.replace(".lib", "")
     lines.append(f"library {lib_stem}")
