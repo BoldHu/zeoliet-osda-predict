@@ -146,7 +146,7 @@ def run_stage3_gulp_verification(
     timeout_sec = int(s3.get("task_timeout_sec", 240))
     num_workers = int(s3.get("num_workers", 4))
     max_cycles = int(s3.get("max_opt_cycles", 500))
-    opt_keywords = tuple(s3.get("opt_keywords", ["opti", "conp", "molmec"]))
+    opt_keywords = tuple(s3.get("opt_keywords", ["opti", "conp"]))
     charge_method = str(s3.get("charge_method", "noelectrostatics"))
     force_field_lib = str(s3.get("force_field_lib", "dreiding.lib"))
 

@@ -140,7 +140,7 @@ def generate_dreiding_gin(
     z: np.ndarray,
     pos: np.ndarray,
     cell: Optional[np.ndarray],
-    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    opt_keywords: Sequence[str] = ("opti", "conp"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
@@ -148,16 +148,20 @@ def generate_dreiding_gin(
 ) -> str:
     """生成标准 GULP 6.2 Dreiding 力场结构弛豫输入文件 (.gin)。
 
-    注意：GULP 6.2 的 dreiding.lib 启用分子力学 1-2/1-3 库仑排除（molmec），
-    与动态 qeq 互斥（GULP 会报错 QEq keyword cannot be used with Coulomb subtraction）；
-    因此与 MIT OSDB 协议一致，纯硅分子筛-OSDA 体系默认采用 Dreiding + molmec + noelectrostatics。
+    注意：
+    1. GULP 6.2 的 dreiding.lib 内置键连排除机制，严禁同时使用 qeq（会触发 Coulomb subtraction 冲突）；
+    2. 对无限三维周期分子筛骨架不可强加 molmec（会导致 GULP 将整块周期骨架当作单分子展开并触发
+       Bond length in molecule has exceeded tolerance），直接由 library dreiding 管理键连与非键项。
     """
     is_periodic = cell is not None
     kw = [str(k).lower() for k in opt_keywords]
-    if not is_periodic:
-        kw = [k for k in kw if k not in ("conp", "conv", "prop")]
+    if is_periodic:
+        # 周期骨架严禁强行注入 molmec，防止无限共价骨架跨边界被误判为断键分子
+        kw = [k for k in kw if k != "molmec"]
+    else:
+        kw = [k for k in kw if k not in ("conp", "conv", "prop", "molmec")]
     if not kw:
-        kw = ["opti", "molmec"]
+        kw = ["opti"]
     if "opti" not in kw and "single" not in kw:
         kw.insert(0, "opti")
 
@@ -165,13 +169,11 @@ def generate_dreiding_gin(
     is_dreiding = "dreiding" in lib_stem.lower()
     cm = (charge_method or "").strip().lower()
 
-    # 防御性清洗：dreiding / molmec 模式下严禁同时传入 qeq，自动切换为 noelectrostatics
-    if is_dreiding or ("molmec" in kw) or ("molq" in kw):
+    # 防御性清洗：dreiding 模式下严禁同时传入 qeq，自动切换为 noelectrostatics
+    if is_dreiding or ("molq" in kw):
         kw = [k for k in kw if k != "qeq"]
         if cm == "qeq" or not cm:
             cm = "noelectrostatics"
-        if "molmec" not in kw:
-            kw.append("molmec")
 
     if cm and cm not in kw:
         kw.append(cm)
@@ -249,13 +251,13 @@ def run_native_gulp_relaxation(
     work_dir: Path,
     job_name: str,
     timeout_sec: int = 240,
-    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    opt_keywords: Sequence[str] = ("opti", "conp"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
     save_relaxed_cif: bool = False,
 ) -> Dict[str, Any]:
-    """原生 GULP 6.2 .gin/.got 子进程弛豫驱动（强制 timeout 超时熔断，conp 异常时自动回退 conv）。"""
+    """原生 GULP 6.2 .gin/.got 子进程弛豫驱动（强制 timeout 超时熔断，异常时自动回退 conv / fix）。"""
     work_dir.mkdir(parents=True, exist_ok=True)
     gin_path = work_dir / f"{job_name}.gin"
     got_path = work_dir / f"{job_name}.got"
@@ -265,11 +267,17 @@ def run_native_gulp_relaxation(
     if gulp_lib is not None:
         env["GULP_LIB"] = str(gulp_lib)
 
-    # 若周期弛豫在 conp 下因初始晶胞应力过大失败，自动尝试定容 conv 弛豫一次
+    # 三级渐进稳健策略：conp -> conv -> conv+fix（锁定初始键连防止三维骨架误报断键）
     kw_attempts: List[Sequence[str]] = [tuple(opt_keywords)]
-    if cell is not None and any(str(k).lower() == "conp" for k in opt_keywords):
-        conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in opt_keywords)
-        kw_attempts.append(conv_kw)
+    if cell is not None:
+        if any(str(k).lower() == "conp" for k in opt_keywords):
+            conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in opt_keywords)
+            kw_attempts.append(conv_kw)
+            kw_attempts.append(conv_kw + ("fix",))
+        else:
+            kw_attempts.append(tuple(opt_keywords) + ("fix",))
+    else:
+        kw_attempts.append(tuple(opt_keywords) + ("fix",))
 
     t0 = time.perf_counter()
     last_diag = "unknown_error"
@@ -426,7 +434,7 @@ def verify_single_complex_task(
     gulp_lib: Optional[Path],
     work_root: Path,
     timeout_sec: int = 240,
-    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    opt_keywords: Sequence[str] = ("opti", "conp"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
@@ -513,7 +521,7 @@ def verify_single_complex_task(
             work_dir=job_dir,
             job_name="osda_gas",
             timeout_sec=rem_timeout,
-            opt_keywords=("opti", "molmec"),
+            opt_keywords=("opti",),
             charge_method=charge_method,
             force_field_lib=force_field_lib,
             max_cycles=max_cycles,
@@ -556,7 +564,7 @@ def compute_or_load_empty_zeolite_energies(
     cache_json_path: Path,
     work_root: Path,
     timeout_sec: int = 240,
-    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    opt_keywords: Sequence[str] = ("opti", "conp"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
@@ -627,7 +635,7 @@ def run_gulp_batch(
     timeout_sec: int = 240,
     num_workers: int = 4,
     resume: bool = True,
-    opt_keywords: Sequence[str] = ("opti", "conp", "molmec"),
+    opt_keywords: Sequence[str] = ("opti", "conp"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,

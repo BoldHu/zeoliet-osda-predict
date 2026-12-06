@@ -96,7 +96,7 @@ stage3_gulp:
   force_field: "dreiding"
   force_field_lib: "dreiding.lib"
   charge_method: "noelectrostatics"
-  opt_keywords: ["opti", "conp", "molmec"]
+  opt_keywords: ["opti", "conp"]
   max_opt_cycles: 500
   task_timeout_sec: 240
   num_workers: 4
