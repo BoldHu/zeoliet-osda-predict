@@ -134,24 +134,25 @@ class InterfacialGuestReadout(nn.Module):
                 alpha_sum.index_add_(0, g_dst, gh_raw_alpha)
                 gh_norm_alpha = gh_raw_alpha / alpha_sum[g_dst].clamp_min(1e-12)
 
-                ctx_in = torch.cat([h_norm[u_host], gh_ef], dim=-1)
-                ctx_msg = self.ctx_proj(ctx_in) * gh_norm_alpha.to(h_norm.dtype).unsqueeze(-1)
+                ctx_in = torch.cat([h_norm[u_host], gh_ef.to(h_norm.dtype)], dim=-1)
+                ctx_msg = self.ctx_proj(ctx_in).to(c_g.dtype) * gh_norm_alpha.to(c_g.dtype).unsqueeze(-1)
                 c_g.index_add_(0, g_dst, ctx_msg)
 
                 # 汇总每个骨架原子（尤其 8MR/10MR 桥氧）获得的跨界注意力总权重，供图 5(c)
                 host_importance.index_add_(0, u_host, gh_norm_alpha)
 
             # 仅对客体原子计算局域能量贡献 eps_g，骨架原子严格置零
-            atom_energy = torch.zeros((num_nodes,), dtype=h_norm.dtype, device=h_norm.device)
+            # 能量广延求和统一在 float32 下执行，兼容 AMP (bf16/fp16) 下 LayerNorm(fp32) 与 Linear(bf16) 混排
+            atom_energy = torch.zeros((num_nodes,), dtype=torch.float32, device=h_norm.device)
             if guest_idx.numel() > 0:
                 guest_in = torch.cat([h_norm[guest_idx], c_g[guest_idx]], dim=-1)
-                eps_guest = self.energy_mlp(guest_in).squeeze(-1)
+                eps_guest = self.energy_mlp(guest_in).squeeze(-1).float()
                 atom_energy[guest_idx] = eps_guest
 
             # 广延性求和与精确双单位归一化
             e_total = _segment_sum(atom_energy, batch, num_graphs)
-            y_osda = e_total / n_osda_safe
-            y_si = e_total / n_si_safe
+            y_osda = e_total / n_osda_safe.float()
+            y_si = e_total / n_si_safe.float()
             graph_repr = h_guest_pool
 
             if return_atom_contributions:
