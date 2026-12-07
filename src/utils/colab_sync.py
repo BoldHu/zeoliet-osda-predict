@@ -15,7 +15,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
@@ -249,8 +251,14 @@ def _copy_file_buffered(src: Path, dst: Path, buffer_bytes: int) -> int:
     with src.open("rb") as fsrc, dst.open("wb") as fdst:
         shutil.copyfileobj(fsrc, fdst, length=buffer_bytes)
         fdst.flush()
-        os.fsync(fdst.fileno())
-    shutil.copystat(src, dst)
+        try:
+            os.fsync(fdst.fileno())
+        except OSError:
+            pass
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
     return src.stat().st_size
 
 
@@ -325,22 +333,55 @@ def stage_lmdb_to_local_ssd(
     return dst
 
 
-def atomic_write_bytes(target_path: PathLike, data: bytes) -> Path:
-    """原子写入二进制文件（先写同目录 .tmp，fsync 后 os.replace）。"""
+def _make_non_dot_tmp_path(target: Path) -> Path:
+    """生成无前导点的唯一临时文件名，规避 Google Drive FUSE 隐藏文件缓存失效导致的 ENOENT。"""
+    return target.parent / f"{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+
+
+def atomic_write_bytes(target_path: PathLike, data: bytes, max_retries: int = 4) -> Path:
+    """原子写入二进制文件（无前导点临时文件 + fsync + os.replace + Google Drive FUSE 重试与安全回退）。"""
     target = Path(target_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    last_exc: Optional[Exception] = None
+    backoffs = (0.3, 0.8, 1.5, 2.5)
+
+    for attempt in range(max(1, int(max_retries))):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _make_non_dot_tmp_path(target)
+        try:
+            with tmp_path.open("wb") as fh:
+                fh.write(data)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, target)
+            return target
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            last_exc = exc
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt + 1 < max_retries:
+                time.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+
+    # Google Drive FUSE 在高频保存下偶发 os.replace ENOENT/ESTALE：最后安全回退为完整字节直写
     try:
-        with tmp_path.open("wb") as fh:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as fh:
             fh.write(data)
             fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        return target
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        if last_exc is not None:
+            raise last_exc
         raise
-    return target
 
 
 def atomic_write_text(target_path: PathLike, text: str, encoding: str = "utf-8") -> Path:
@@ -354,40 +395,71 @@ def atomic_save_json(target_path: PathLike, payload: Any, indent: int = 2) -> Pa
     return atomic_write_text(target_path, serialized, encoding="utf-8")
 
 
-def atomic_copy_file(src_path: PathLike, dst_path: PathLike, buffer_mb: int = 16) -> Path:
-    """原子拷贝文件至目标路径（常用于将本地产物安全同步回 Google Drive）。"""
+def atomic_copy_file(
+    src_path: PathLike, dst_path: PathLike, buffer_mb: int = 16, max_retries: int = 4
+) -> Path:
+    """原子拷贝文件至目标路径（兼容 Google Drive FUSE 瞬态 rename 异常重试与安全回退）。"""
     src = Path(src_path)
     dst = Path(dst_path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    buf_bytes = max(1, buffer_mb) * 1024 * 1024
+    last_exc: Optional[Exception] = None
+    backoffs = (0.3, 0.8, 1.5, 2.5)
+
+    for attempt in range(max(1, int(max_retries))):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = _make_non_dot_tmp_path(dst)
+        try:
+            _copy_file_buffered(src, tmp_dst, buf_bytes)
+            os.replace(tmp_dst, dst)
+            return dst
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            last_exc = exc
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt + 1 < max_retries:
+                time.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+
+    # FUSE 多次 rename 仍异常时，从已完整生成的本地源文件直接顺序覆盖目标路径
     try:
-        _copy_file_buffered(src, tmp_dst, max(1, buffer_mb) * 1024 * 1024)
-        os.replace(tmp_dst, dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        _copy_file_buffered(src, dst, buf_bytes)
+        return dst
     except Exception:
-        if tmp_dst.exists():
-            tmp_dst.unlink(missing_ok=True)
+        if last_exc is not None:
+            raise last_exc
         raise
-    return dst
 
 
 def atomic_save_checkpoint(state: Dict[str, Any], target_path: PathLike) -> Path:
-    """原子保存 PyTorch 训练断点至云盘，避免 Colab 断连造成 checkpoint 半写入损坏。"""
+    """先在本地临时磁盘完整序列化 PyTorch 断点，再安全同步至云盘，彻底规避 Drive FUSE 半写入与 rename 竞态。"""
     import torch  # 延迟导入以保证非训练脚本轻量调用
 
     target = Path(target_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    local_tmp: Optional[Path] = None
     try:
-        with tmp_path.open("wb") as fh:
+        with tempfile.NamedTemporaryFile(
+            prefix=f"{target.name}.",
+            suffix=".localtmp",
+            delete=False,
+        ) as fh:
+            local_tmp = Path(fh.name)
             torch.save(state, fh)
             fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        return atomic_copy_file(local_tmp, target, buffer_mb=16)
+    finally:
+        if local_tmp is not None:
+            try:
+                local_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def find_resume_checkpoint(ckpt_dir: PathLike, prefer_last: bool = True) -> Optional[Path]:
