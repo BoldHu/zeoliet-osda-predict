@@ -225,6 +225,7 @@ class RigidBodyPosePerturber:
         t_lim = self.clash_trans if is_clash_mode else self.max_trans
         r_lim = self.clash_rot_deg if is_clash_mode else self.max_rot_deg
 
+        host_idx = np.flatnonzero(~is_guest)
         for cid in unique_cids:
             idx = np.flatnonzero(comp_ids == cid)
             if idx.size == 0:
@@ -238,9 +239,30 @@ class RigidBodyPosePerturber:
             axis = axis / norm if norm > 1e-8 else np.array([0.0, 0.0, 1.0])
             angle_rad = math.radians(float(gen.uniform(-r_lim, r_lim)))
             rot_mat = _rodrigues_rotation(axis, angle_rad)
-            trans = gen.uniform(-t_lim, t_lim, size=(1, 3))
+            rotated_cart = (unwrapped - centroid) @ rot_mat.T + centroid
 
-            new_cart = (unwrapped - centroid) @ rot_mat.T + centroid + trans
+            if is_clash_mode and host_idx.size > 0:
+                # 沿最近主客体 MIC 连线将整个客体刚体平移至孔壁位阻冲突区 (d_min ∈ [1.15, 1.65] Å)，
+                # 严格保持客体分子内 GG 键长不变并确保真实触发位阻门控 (d_min < 1.8 Å)。
+                g_frac = (rotated_cart @ inv_cell) % 1.0
+                h_frac = frac_all[host_idx]
+                df = h_frac[None, :, :] - g_frac[:, None, :]
+                df -= np.round(df)
+                d_vec = df @ cell
+                d_norm = np.linalg.norm(d_vec, axis=-1)
+                flat_min = int(np.argmin(d_norm))
+                g_m, h_m = divmod(flat_min, h_frac.shape[0])
+                cur_d = float(d_norm[g_m, h_m])
+                target_d = float(gen.uniform(1.15, 1.65))
+                if cur_d > target_d and cur_d > 1e-6:
+                    unit_dir = d_vec[g_m, h_m] / cur_d
+                    trans = unit_dir[None, :] * (cur_d - target_d)
+                else:
+                    trans = gen.uniform(-t_lim, t_lim, size=(1, 3))
+            else:
+                trans = gen.uniform(-t_lim, t_lim, size=(1, 3))
+
+            new_cart = rotated_cart + trans
             pos[idx] = wrap_positions_to_cell(new_cart, cell)
 
         return self.builder.rebuild_edges_after_pose_update(base_graph, pos)
@@ -339,6 +361,106 @@ def write_single_lmdb(
         conn.close()
     print(f"[lmdb_dataset] 本地环境未安装 lmdb，已写入兼容 SQLite 缓存: {db_file} ({len(graphs)} 条)")
     return dst
+
+
+class StreamingSingleLMDBWriter:
+    """流式单构象 LMDB 写入器：边构图边压缩落盘，支持十万~百万级全量数据在 < 2 GB 内存下零 OOM 构建。"""
+
+    def __init__(
+        self,
+        lmdb_path: PathLike,
+        map_size_gb: float = 16.0,
+        commit_interval: int = 1000,
+    ) -> None:
+        self.dst = Path(lmdb_path)
+        self.map_size_gb = float(map_size_gb)
+        self.commit_interval = max(1, int(commit_interval))
+        self.count = 0
+        self.sample_meta: List[Dict[str, Any]] = []
+        self._env: Any = None
+        self._txn: Any = None
+        self._sqlite_conn: Any = None
+
+    def __enter__(self) -> "StreamingSingleLMDBWriter":
+        self.dst.parent.mkdir(parents=True, exist_ok=True)
+        if _has_lmdb():
+            import lmdb
+
+            _force_close_readonly_lmdb(self.dst)
+            self._env = lmdb.open(
+                str(self.dst),
+                map_size=int(self.map_size_gb * (1024 ** 3)),
+                subdir=True,
+                meminit=False,
+                map_async=True,
+            )
+            self._txn = self._env.begin(write=True)
+        else:
+            self.dst.mkdir(parents=True, exist_ok=True)
+            db_file = self.dst / "fallback_store.sqlite"
+            if db_file.exists():
+                db_file.unlink()
+            self._sqlite_conn = sqlite3.connect(str(db_file))
+            self._sqlite_conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB)")
+        return self
+
+    def append(self, g: Dict[str, Any]) -> Dict[str, Any]:
+        idx = self.count
+        key_str = f"{idx:08d}"
+        blob = _pack_obj(g)
+        if self._txn is not None:
+            self._txn.put(key_str.encode("ascii"), blob)
+            if (idx + 1) % self.commit_interval == 0:
+                self._txn.commit()
+                self._txn = self._env.begin(write=True)
+        else:
+            self._sqlite_conn.execute("INSERT INTO kv (k, v) VALUES (?, ?)", (key_str, blob))
+            if (idx + 1) % self.commit_interval == 0:
+                self._sqlite_conn.commit()
+
+        smi = str(g.get("smiles", ""))
+        zeo = str(g.get("zeolite_code", "UNK"))
+        can = canonicalize_smiles(smi)
+        meta_row = {
+            "idx": idx,
+            "sample_id": str(g.get("sample_id", f"s_{idx:06d}")),
+            "zeolite_code": zeo,
+            "smiles": smi,
+            "canonical_smiles": can,
+            "pair_key": make_pair_key(zeo, can),
+            "y_osda": float(g["y_osda"]),
+            "y_si": float(g["y_si"]),
+        }
+        self.sample_meta.append(meta_row)
+        self.count += 1
+        return meta_row
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        meta = {
+            "format": "zeohge_single_v1",
+            "num_samples": self.count,
+            "sample_meta": self.sample_meta,
+        }
+        try:
+            if self._env is not None:
+                if exc_type is None and self._txn is not None:
+                    self._txn.put(b"__meta__", _pack_obj(meta))
+                    self._txn.commit()
+                elif self._txn is not None:
+                    self._txn.abort()
+                self._env.sync()
+                self._env.close()
+                if exc_type is None:
+                    print(f"[lmdb_dataset] 流式写入 LMDB 完成: {self.dst} ({self.count:,} 条单构象图)")
+            elif self._sqlite_conn is not None:
+                if exc_type is None:
+                    self._sqlite_conn.execute("INSERT INTO kv (k, v) VALUES (?, ?)", ("__meta__", _pack_obj(meta)))
+                    self._sqlite_conn.commit()
+                self._sqlite_conn.close()
+        finally:
+            self._env = None
+            self._txn = None
+            self._sqlite_conn = None
 
 
 def write_multi_pose_lmdb(
@@ -610,6 +732,7 @@ class MultiConformerSetLMDBDataset(Dataset):
         keep_clean_anchor: bool = True,
         deterministic_seed: Optional[int] = None,
         prefer_pyg: bool = True,
+        always_perturb_non_anchor: bool = False,
     ) -> None:
         self.reader = _KVReader(lmdb_path)
         self.meta = self.reader.get("__meta__")
@@ -622,6 +745,7 @@ class MultiConformerSetLMDBDataset(Dataset):
         self.keep_clean_anchor = bool(keep_clean_anchor)
         self.deterministic_seed = deterministic_seed
         self.prefer_pyg = bool(prefer_pyg)
+        self.always_perturb_non_anchor = bool(always_perturb_non_anchor)
 
         if self.fmt == "zeohge_multipose_v1":
             total_sets = int(self.meta["num_sets"])
@@ -689,14 +813,28 @@ class MultiConformerSetLMDBDataset(Dataset):
 
             poses = []
             if self.keep_clean_anchor:
-                poses.append(base_dicts[0])
-            for g in base_dicts[1:]:
-                if len(poses) >= target_k:
-                    break
-                poses.append(g)
-            while len(poses) < target_k:
-                src_g = base_dicts[int(rng.integers(0, len(base_dicts)))]
-                poses.append(self.perturber.perturb(src_g, rng=rng))
+                poses.append(anchor)
+
+            non_anchor_pool = [g for g in base_dicts if g is not anchor] or list(base_dicts)
+            if self.always_perturb_non_anchor:
+                # 显式对非锚点构象施加刚体扰动与位阻冲突注入（用于 Stage 2 门控训练与实验 3 抗噪评测）
+                while len(poses) < target_k:
+                    src_g = non_anchor_pool[int(rng.integers(0, len(non_anchor_pool)))]
+                    poses.append(self.perturber.perturb(src_g, rng=rng))
+            else:
+                if len(non_anchor_pool) > max(0, target_k - len(poses)) and target_k > len(poses):
+                    pick_n = target_k - len(poses)
+                    pick_idx = rng.choice(len(non_anchor_pool), size=pick_n, replace=False)
+                    for pi in pick_idx:
+                        poses.append(non_anchor_pool[int(pi)])
+                else:
+                    for g in non_anchor_pool:
+                        if len(poses) >= target_k:
+                            break
+                        poses.append(g)
+                while len(poses) < target_k:
+                    src_g = base_dicts[int(rng.integers(0, len(base_dicts)))]
+                    poses.append(self.perturber.perturb(src_g, rng=rng))
 
         pose_graphs = [dict_to_graph_data(p, prefer_pyg=self.prefer_pyg) for p in poses]
         return {

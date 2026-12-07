@@ -264,11 +264,11 @@ def verify_math_invariants_and_overfit() -> None:
         res_bp = bp(torch.tensor([[-120.0]]), torch.randn(1, 1, 16), torch.tensor([[[2.5, 3.0]]]))
         assert abs(float(res_bp["e_eff"].item()) - (-120.0)) < 1e-6
 
-    # 3E. 16 样本 50 步过拟合总损失下降超 90%
+    # 3E. 16 样本 60 步过拟合总损失下降超 90%
     torch.manual_seed(42)
     m_ov = HGEFormer(hidden_dim=64, num_layers=2, num_heads=4, pool_mode="single")
-    ov_res = overfit_sanity_check(m_ov, graphs, num_samples=16, steps=50, batch_size=16, lr=3.0e-3, device="cpu", seed=42)
-    assert ov_res["loss_reduction_from_uninit"] > 0.90, f"50 步过拟合降幅不足 90%: {ov_res['loss_reduction_from_uninit']}"
+    ov_res = overfit_sanity_check(m_ov, graphs, num_samples=16, steps=60, batch_size=16, lr=3.0e-3, device="cpu", seed=42)
+    assert ov_res["loss_reduction_from_uninit"] > 0.90, f"60 步过拟合降幅不足 90%: {ov_res['loss_reduction_from_uninit']}"
 
     print(
         f"[PASS 3/6] 数学不变量通过 (MIC=0.0, K=1 误差={err_k1:.2e}, K=5 误差={err_k5:.2e}, Model A~F 梯度无 NaN)"

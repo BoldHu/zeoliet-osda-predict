@@ -130,6 +130,35 @@ def _mpl_version_tuple() -> Tuple[int, int]:
         return (3, 6)
 
 
+def _font_has_cjk_glyphs(font_name: str) -> bool:
+    """用 FreeType 实测指定字体是否真实包含简体中文常用字形，避免注册了空壳或纯西文字体。"""
+    fpath = _font_file_for_name(font_name)
+    if not fpath or not Path(fpath).exists():
+        return False
+    try:
+        from matplotlib.ft2font import FT2Font
+
+        ft = FT2Font(fpath)
+        cmap = ft.get_charmap()
+        # 检查代表性简体中文字符（最、图、结、合、能、筛）
+        return all(ord(ch) in cmap for ch in ("最", "图", "结", "合", "能", "筛"))
+    except Exception:
+        return False
+
+
+def _pick_verified_cjk_font(avail: set) -> Optional[str]:
+    for name in _FONT_CANDIDATES_CJK:
+        if name in avail and _font_has_cjk_glyphs(name):
+            return name
+    # 兜底扫描系统里所有包含 CJK/Song/Hei/Kai/Ming 的字体
+    for name in sorted(avail):
+        low = name.lower()
+        if any(tok in low for tok in ("cjk", "song", "simsun", "hei", "yahei", "uming", "ming", "pingfang")):
+            if _font_has_cjk_glyphs(name):
+                return name
+    return None
+
+
 def setup_journal_style(
     font_cache_dir: PathLike = "/usr/local/share/fonts/zeohge",
     auto_download_cjk: bool = False,
@@ -137,47 +166,56 @@ def setup_journal_style(
 ) -> Dict[str, str]:
     """初始化《中国科学：技术科学》中英混排出版级 Matplotlib 样式。
 
-    返回已激活的西文与中文字体名称，确保零中文乱码与零缺字警告。
+    返回已激活的西文与中文字体名称，确保 PNG/TIFF/PDF/SVG 与 mathtext 均零中文乱码与零缺字警告。
     """
     extra_dirs = [
         Path(font_cache_dir),
+        Path("/usr/local/share/fonts/zeohge"),
         Path("/usr/share/fonts/opentype/noto"),
         Path("/usr/share/fonts/truetype/noto"),
     ]
     _register_custom_font_dirs(extra_dirs)
 
     avail = _available_font_names()
-    cjk_font = next((name for name in _FONT_CANDIDATES_CJK if name in avail), None)
+    cjk_font = _pick_verified_cjk_font(avail)
     if cjk_font is None and auto_download_cjk:
         _download_noto_serif_if_needed(Path(font_cache_dir))
         avail = _available_font_names()
-        cjk_font = next((name for name in _FONT_CANDIDATES_CJK if name in avail), None)
+        cjk_font = _pick_verified_cjk_font(avail)
 
     latin_font = next((name for name in _FONT_CANDIDATES_LATIN if name in avail), "DejaVu Serif")
     cjk_font_final = cjk_font or latin_font
 
-    # Matplotlib >= 3.6 支持列表内逐字形回退：西文与数字优先 Times New Roman，中文自动落到宋体；
-    # Matplotlib 3.5.x 仅使用列表首字体渲染整串文本，因此将含全套拉丁+中文的宋体置首防缺字告警。
-    if _mpl_version_tuple() >= (3, 6):
-        serif_stack = [latin_font, cjk_font_final, "DejaVu Serif"]
-    else:
-        serif_stack = [cjk_font_final, latin_font, "DejaVu Serif"]
-
-    # 去重同时保持顺序
+    # 将同时具备完整中文宋体 + 西文衬线字形的 CJK 字体置首，彻底解决 Matplotlib PDF 后端
+    # 对 font.serif 列表不做跨字体回退导致的 "Glyph missing from Liberation Serif" 及方块乱码问题。
+    serif_stack = [cjk_font_final, latin_font, "DejaVu Serif"]
     seen = set()
     serif_unique = [f for f in serif_stack if not (f in seen or seen.add(f))]
 
-    # Matplotlib 3.5 的 pdf.fonttype=42 子集化对 .ttc 字体集合（如 simsun.ttc / NotoSerifCJK.ttc）
-    # 未传递 fontNumber，会触发 fontTools TTLibError；此时自动切换为矢量 Type 3 嵌入（视觉等价且无损矢量）。
+    # Matplotlib PDF Type 42 子集化对 .ttc 集合字体在多版本下可能丢失子字面索引，统一采用无损矢量 Type 3
     cjk_fname = (_font_file_for_name(cjk_font_final) or "").lower()
-    pdf_fonttype = 3 if (cjk_fname.endswith(".ttc") and _mpl_version_tuple() < (3, 7)) else 42
+    pdf_fonttype = 3 if cjk_fname.endswith(".ttc") else 42
+
+    # 关键：当字符串同时包含中文与 $...$ 数学公式时，Matplotlib 3.8+ mathtext 会用 mathtext.rm
+    # 渲染非数学中文片段；若 mathtext.fontset="stix"，STIXGeneral 无中文字形会导致方块乱码！
+    # 使用 custom 数学字体集：普通文本走 CJK 宋体、斜体变量走 Times/Liberation、符号回退 STIX。
+    mathtext_params: Dict[str, object] = {
+        "mathtext.fontset": "custom",
+        "mathtext.rm": cjk_font_final,
+        "mathtext.sf": cjk_font_final,
+        "mathtext.it": f"{latin_font}:italic",
+        "mathtext.bf": f"{cjk_font_final}:bold",
+        "mathtext.default": "regular",
+    }
+    if "mathtext.fallback" in plt.rcParams:
+        mathtext_params["mathtext.fallback"] = "stix"
 
     plt.rcParams.update(
         {
             "font.family": "serif",
             "font.serif": serif_unique,
             "font.sans-serif": serif_unique,
-            "mathtext.fontset": "stix",
+            **mathtext_params,
             "axes.unicode_minus": False,
             "font.size": base_fontsize,
             "axes.labelsize": base_fontsize,
@@ -224,6 +262,7 @@ def setup_journal_style(
     return {
         "latin_font": latin_font,
         "cjk_font": cjk_font_final,
+        "cjk_font_file": cjk_fname,
         "matplotlib_version": matplotlib.__version__,
     }
 
@@ -236,7 +275,10 @@ def save_publication_figure(
     dpi: int = 600,
     close: bool = True,
 ) -> Dict[str, str]:
-    """将图表同时导出为 600 DPI 位图（PNG/TIFF）与可编辑矢量图（PDF/SVG）。"""
+    """先写入本地临时文件再安全同步至目标目录（兼容 Google Drive FUSE），导出 600 DPI 位图与矢量图。"""
+    import tempfile
+    from ..utils.colab_sync import atomic_copy_file
+
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     saved: Dict[str, str] = {}
@@ -244,27 +286,36 @@ def save_publication_figure(
     for fmt in formats:
         ext = fmt.lower().lstrip(".")
         target = out_dir / f"{stem}.{ext}"
-        tmp_path = out_dir / f".{stem}.tmp.{os.getpid()}.{ext}"
         save_kwargs: Dict[str, object] = {"format": ext, "bbox_inches": "tight", "pad_inches": 0.04}
         if ext in ("png", "tiff", "tif", "jpg"):
             save_kwargs["dpi"] = int(dpi)
             save_kwargs["facecolor"] = "white"
+
+        local_tmp: Optional[Path] = None
         try:
+            with tempfile.NamedTemporaryFile(prefix=f"{stem}.", suffix=f".{ext}", delete=False) as fh:
+                local_tmp = Path(fh.name)
             try:
-                fig.savefig(tmp_path, **save_kwargs)
+                fig.savefig(local_tmp, **save_kwargs)
             except Exception as exc:
                 # 若特定版本 fontTools 对 .ttc/.otf 执行 Type42 子集化失败，自动退回 Type 3 矢量嵌入
-                if ext in ("pdf", "ps", "eps") and ("font number" in str(exc).lower() or "ttlib" in type(exc).__name__.lower()):
+                if ext in ("pdf", "ps", "eps") and (
+                    "font number" in str(exc).lower()
+                    or "ttlib" in type(exc).__name__.lower()
+                    or "cff" in str(exc).lower()
+                ):
                     with plt.rc_context({"pdf.fonttype": 3, "ps.fonttype": 3}):
-                        fig.savefig(tmp_path, **save_kwargs)
+                        fig.savefig(local_tmp, **save_kwargs)
                 else:
                     raise
-            os.replace(tmp_path, target)
+            atomic_copy_file(local_tmp, target, buffer_mb=8)
             saved[ext] = str(target)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
+        finally:
+            if local_tmp is not None:
+                try:
+                    local_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     if close:
         plt.close(fig)

@@ -182,6 +182,7 @@ class InterfacialGuestReadout(nn.Module):
             "y_osda": y_osda,
             "y_si": y_si,
             "h_guest_pool": h_guest_pool,
+            "h_cell_pool": h_cell_pool,
             "graph_repr": graph_repr,
         }
         if atom_contrib_info is not None:

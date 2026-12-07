@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import math
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-from ..utils.colab_sync import atomic_write_text
+from ..utils.colab_sync import atomic_copy_file, atomic_write_text
 
 PathLike = Union[str, Path]
 
@@ -132,19 +133,25 @@ def export_three_line_table(
     tex_lines.append(r"\end{table*}")
     tex_path = atomic_write_text(out_dir / f"{stem}.tex", "\n".join(tex_lines) + "\n")
 
-    # 3. Excel (.xlsx) 或无 openpyxl 时的 .csv 降级
+    # 3. Excel (.xlsx) 或无 openpyxl 时的 .csv 降级（先写本地临时文件再安全同步至云盘）
     excel_path = out_dir / f"{stem}.xlsx"
-    tmp_xlsx = out_dir / f".{stem}.tmp.{os.getpid()}.xlsx"
+    local_tmp_xlsx: Optional[Path] = None
     try:
-        df.to_excel(tmp_xlsx, index=False, sheet_name="Table")
-        os.replace(tmp_xlsx, excel_path)
+        with tempfile.NamedTemporaryFile(prefix=f"{stem}.", suffix=".xlsx", delete=False) as fh:
+            local_tmp_xlsx = Path(fh.name)
+        df.to_excel(local_tmp_xlsx, index=False, sheet_name="Table")
+        atomic_copy_file(local_tmp_xlsx, excel_path, buffer_mb=4)
         tabular_saved = str(excel_path)
     except Exception:
-        if tmp_xlsx.exists():
-            tmp_xlsx.unlink(missing_ok=True)
         csv_p = out_dir / f"{stem}.csv"
         atomic_write_text(csv_p, df.to_csv(index=False))
         tabular_saved = str(csv_p)
+    finally:
+        if local_tmp_xlsx is not None:
+            try:
+                local_tmp_xlsx.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return {"md": str(md_path), "tex": str(tex_path), "excel": tabular_saved}
 

@@ -27,6 +27,7 @@ from ..utils.seed_and_log import JsonlMetricsLogger, WallClockTimer, setup_logge
 from .losses import DualUnitRankingLoss
 from .trainer_stage1 import (
     _autocast_ctx,
+    _make_grad_scaler,
     _unwrap_model,
     build_warmup_cosine_scheduler,
     capture_rng_state,
@@ -322,7 +323,7 @@ class Stage2EnsembleTrainer:
             warmup_epochs=self.warmup_epochs,
             min_lr_ratio=self.min_lr / max(self.head_lr, 1e-12),
         )
-        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_scaler)
+        self.scaler = _make_grad_scaler(enabled=self.use_scaler)
 
         self.start_epoch = 1
         self.global_step = 0

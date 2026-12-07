@@ -43,6 +43,8 @@ OSDB_MDF_DOI = "10.18126/c5z9-zej7"
 OSDB_PORTAL_URL = "https://zeodb.mit.edu/index"
 ZENODO_EXTENDED_RECORD_ID = "15657107"
 ZEOBIND_GITHUB_URL = "https://github.com/learningmatter-mit/zeobind"
+ZEOBIND_MDF_DOI = "10.18126/trpy-er69"
+ZEOBIND_MDF_URL = "https://materialsdatafacility.org/detail/2cd2e3f3-12d3-4cd9-8ef0-efd91c0f8e3a-1.0?type=dataset"
 
 DEFAULT_IZA_CODES: Tuple[str, ...] = (
     "CHA", "AEI", "MFI", "BEC", "FAU", "LTA",
@@ -97,6 +99,70 @@ def extract_archive(archive_path: PathLike, dest_dir: PathLike) -> Path:
             shutil.copyfileobj(fin, fout, length=8 * 1024 * 1024)
         return out_file
     return src
+
+
+def extract_nested_archives_to_local(
+    source_path: PathLike,
+    local_extract_dir: PathLike,
+    exclude_smoke: bool = True,
+) -> Path:
+    """将云盘原始压缩包（含 Zenodo 15657107 AllData.zip 及其嵌套 001..005.zip）高速解压至本地 SSD。
+
+    严禁向 Google Drive FUSE 解压十万级小 CIF 文件，全部解压与嵌套展开仅在本地 NVMe/SSD 执行。
+    """
+    src = Path(source_path)
+    dst = Path(local_extract_dir)
+    marker = dst / ".extract_complete.json"
+
+    archives: List[Path] = []
+    if src.is_file() and src.name.lower().endswith((".zip", ".tar.gz", ".tgz", ".tar")):
+        archives = [src]
+    elif src.is_dir():
+        archives = sorted(
+            p for p in src.iterdir()
+            if p.is_file()
+            and p.name.lower().endswith((".zip", ".tar.gz", ".tgz", ".tar"))
+            and (not exclude_smoke or "offline_smoke_osdb" not in p.parts)
+        )
+
+    if not archives:
+        return src
+
+    sig = [{"name": a.name, "size": a.stat().st_size} for a in archives]
+    if marker.exists():
+        try:
+            prev = json.loads(marker.read_text(encoding="utf-8"))
+            if prev.get("archives") == sig:
+                print(f"[downloaders] 本地 SSD 解压缓存已是最新，直接复用: {dst}")
+                return dst
+        except Exception:
+            pass
+
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    for arc in archives:
+        print(f"[downloaders] 正在解压至本地 SSD: {arc.name} -> {dst} ...")
+        extract_archive(arc, dst)
+
+    # 展开嵌套压缩包（如 Zenodo 15657107 内 OSDA-zeolite Database/001.zip ~ 005.zip）
+    nested_zips = sorted(
+        p for p in dst.rglob("*")
+        if p.is_file() and p.name.lower().endswith((".zip", ".tar.gz", ".tgz"))
+    )
+    for nz in nested_zips:
+        print(f"[downloaders] 正在展开嵌套归档至本地 SSD: {nz.name} ...")
+        extract_archive(nz, nz.parent / nz.stem)
+        try:
+            nz.unlink()
+        except OSError:
+            pass
+
+    atomic_save_json(marker, {"archives": sig, "elapsed_sec": round(time.perf_counter() - t0, 2)})
+    print(f"[downloaders] 本地 SSD 解压与嵌套展开全部完成，耗时 {time.perf_counter() - t0:.1f} s -> {dst}")
+    return dst
 
 
 def download_file_resumable(
@@ -307,6 +373,15 @@ def prepare_osdb_dataset(
         extract_archive(existing_archive, target_dir)
         return target_dir
 
+    # 检查目录内是否已有完整压缩包（如 AllData.zip）——保持单压缩包驻留云盘，避免向 Drive FUSE 解压十万小文件
+    local_archives = [
+        p for p in target_dir.iterdir()
+        if p.is_file() and p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))
+    ]
+    if local_archives and not fallback_offline_smoke:
+        print(f"[downloaders] 检测到云盘已缓存原始数据集归档 ({[a.name for a in local_archives]})，将在本地 SSD 高速解压。")
+        return target_dir
+
     # 检查目录内是否已有真实解压或上传的数据文件（full 模式严格排除 offline_smoke_osdb 合成目录）
     ready_files = [
         p for p in target_dir.rglob("*")
@@ -318,13 +393,7 @@ def prepare_osdb_dataset(
         print(f"[downloaders] 检测到本地/云盘已存在真实 OSDB 数据 ({len(ready_files)} 个文件): {target_dir}")
         return target_dir
 
-    local_archives = [
-        p for p in target_dir.iterdir()
-        if p.is_file() and p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))
-    ]
     if local_archives:
-        for arc in local_archives:
-            extract_archive(arc, target_dir)
         return target_dir
 
     # smoke 模式若未预先放置真实数据，直接快速生成/复用物理微型验证集（免等待数 GB 下载）
@@ -337,16 +406,15 @@ def prepare_osdb_dataset(
         print("[downloaders] smoke 预演模式且云盘尚未放置全量 OSDB，生成物理微型离线验证集...")
         return generate_offline_smoke_dataset(smoke_dir, num_samples=smoke_size, seed=seed)
 
-    # full 模式（或显式指定来源）：优先直链 / Zenodo 15657107 自动下载并 MD5 校验
+    # full 模式（或显式指定来源）：单压缩包下载到云盘并 MD5 校验，不直接向 Drive FUSE 展开十万小文件
     if download_url:
-        zip_path = download_file_resumable(download_url, target_dir / "osdb_archive.zip")
-        extract_archive(zip_path, target_dir)
+        download_file_resumable(download_url, target_dir / "osdb_archive.zip")
         return target_dir
 
     rec_id = zenodo_record_id or ZENODO_EXTENDED_RECORD_ID
     try:
-        print(f"[downloaders] 正在从 Zenodo 记录 {rec_id} 自动拉取真实分子筛-OSDA 结合能数据库...")
-        download_zenodo_record(rec_id, target_dir, verify_md5=True, extract_archives=True)
+        print(f"[downloaders] 正在从 Zenodo 记录 {rec_id} 自动拉取真实分子筛-OSDA 结合能数据库（单归档落盘云盘）...")
+        download_zenodo_record(rec_id, target_dir, verify_md5=True, extract_archives=False)
         return target_dir
     except Exception as exc:
         if fallback_offline_smoke:
@@ -427,8 +495,10 @@ def prepare_zeobind_library(
             )
         raise FileNotFoundError(
             f"未在 {target_dir} 找到真实的 ZeoBind 230 万虚拟季铵盐分子库文件。\n"
-            f"该数据集官方托管于 Materials Data Facility (MDF)，请参照 {ZEOBIND_GITHUB_URL} "
-            f"下载分子库（.parquet/.csv/.smi）后上传至云盘目录 raw_data/zeobind_2m/。"
+            f"官方下载入口（Materials Data Facility, DOI: {ZEOBIND_MDF_DOI}）：\n"
+            f"  - 数据集页面: {ZEOBIND_MDF_URL}\n"
+            f"  - 代码仓库说明: {ZEOBIND_GITHUB_URL}\n"
+            f"下载分子库（.parquet/.csv/.smi）后上传至云盘 raw_data/zeobind_2m/ 即可。"
         )
 
     if candidate.suffix.lower() in {".csv", ".smi", ".txt", ".gz"}:

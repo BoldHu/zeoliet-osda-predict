@@ -20,13 +20,14 @@ import pandas as pd
 
 EV_TO_KJ_MOL = 96.48533212
 
-# 公开数据集中常见的多套列名同义词映射
+# 公开数据集中常见的多套列名同义词映射（兼容 OSDB、Zenodo 15657107 AllData.zip 与自定义表）
 FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "sample_id": ("sample_id", "id", "uid", "complex_id", "index", "name"),
+    "sample_id": ("sample_id", "crystal_id", "id", "uid", "complex_id", "index", "name"),
     "zeolite_code": ("zeolite_code", "zeolite", "framework", "iza_code", "topology", "zeo"),
-    "smiles": ("smiles", "osda_smiles", "canonical_smiles", "ligand_smiles", "guest_smiles", "InChI_SMILES"),
+    "smiles": ("smiles", "SMILES", "osda_smiles", "canonical_smiles", "ligand_smiles", "guest_smiles", "InChI_SMILES"),
     "binding_energy_osda": (
         "binding_energy_osda",
+        "cal",
         "binding_osda",
         "E_bind_osda",
         "binding_energy",
@@ -42,7 +43,7 @@ FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
         "Binding (SiO2)",
         "energy_si",
     ),
-    "n_osda": ("n_osda", "loading", "num_osda", "osda_loading", "Loading"),
+    "n_osda": ("n_osda", "Loading", "loading", "num_osda", "osda_loading"),
     "n_si": ("n_si", "num_si", "n_t_atoms", "si_count"),
     "cif_path": ("cif_path", "structure_path", "file", "cif_file", "filename"),
     "cif_str": ("cif_str", "cif", "structure_cif", "cif_string"),
@@ -61,17 +62,19 @@ def _pick_first(row: Dict[str, Any], aliases: Tuple[str, ...]) -> Any:
     return None
 
 
-def _iter_raw_records(input_path: Path) -> Iterable[Dict[str, Any]]:
+def _iter_raw_records(input_path: Path, exclude_smoke: bool = False) -> Iterable[Dict[str, Any]]:
     """支持读取 CSV / TSV / Parquet / JSON / JSONL / Pickle 格式的原始数据集表。"""
     if input_path.is_dir():
         candidates = sorted(
             p for p in input_path.rglob("*")
-            if p.is_file() and p.suffix.lower() in {".jsonl", ".json", ".csv", ".parquet", ".pkl"}
+            if p.is_file()
+            and p.suffix.lower() in {".jsonl", ".json", ".csv", ".parquet", ".pkl"}
+            and (not exclude_smoke or "offline_smoke_osdb" not in p.parts)
         )
         if not candidates:
             raise FileNotFoundError(f"目录内未发现可解析的数据表文件: {input_path}")
         for fp in candidates:
-            yield from _iter_raw_records(fp)
+            yield from _iter_raw_records(fp, exclude_smoke=exclude_smoke)
         return
 
     suffix = input_path.suffix.lower()
@@ -124,15 +127,18 @@ def convert_records(
     cif_dir: Optional[Path] = None,
     energy_unit: str = "kj_mol",
     max_records: Optional[int] = None,
+    exclude_smoke: bool = False,
 ) -> Dict[str, Any]:
-    """将外部原始数据表标准化对齐为 ZeoHGE 统一 JSONL 清单。"""
+    """将外部原始数据表标准化对齐为 ZeoHGE 统一 JSONL 清单（自动按 sample_id 去重并兼容 Zenodo 15657107 字段）。"""
     scale = EV_TO_KJ_MOL if energy_unit.lower() == "ev" else 1.0
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
-    # 若提供了 CIF 目录，预索引文件名以便按 sample_id 关联
+    # 若提供了 CIF 目录，预索引文件名以便按 sample_id / crystal_id 关联
     cif_index: Dict[str, str] = {}
     if cif_dir is not None and cif_dir.exists():
         for cp in cif_dir.rglob("*.cif"):
+            if exclude_smoke and "offline_smoke_osdb" in cp.parts:
+                continue
             cif_index[cp.stem] = str(cp.resolve())
             cif_index[cp.name] = str(cp.resolve())
 
@@ -140,15 +146,25 @@ def convert_records(
     written = 0
     skipped = 0
     zeolites_seen = set()
+    seen_sids = set()
 
     with output_jsonl.open("w", encoding="utf-8") as fout:
-        for idx, raw in enumerate(_iter_raw_records(input_path)):
+        for idx, raw in enumerate(_iter_raw_records(input_path, exclude_smoke=exclude_smoke)):
             if max_records is not None and written >= max_records:
                 break
             total_read += 1
 
-            sid = str(_pick_first(raw, FIELD_ALIASES["sample_id"]) or f"rec_{idx:07d}")
+            sid = str(_pick_first(raw, FIELD_ALIASES["sample_id"]) or f"rec_{idx:07d}").strip()
+            if sid in seen_sids:
+                skipped += 1
+                continue
+
             zeo = str(_pick_first(raw, FIELD_ALIASES["zeolite_code"]) or "").strip().upper()
+            # 兼容 Zenodo 15657107 (crystal_id="AFR_4772_2", "MWW_3874_2") 自动提取前缀拓扑码
+            if not zeo and "_" in sid:
+                prefix = sid.split("_", 1)[0].strip().upper().lstrip("*-")
+                if 2 <= len(prefix) <= 5 and prefix.isalnum():
+                    zeo = prefix
             smi = str(_pick_first(raw, FIELD_ALIASES["smiles"]) or "").strip()
 
             e_osda_raw = _pick_first(raw, FIELD_ALIASES["binding_energy_osda"])
@@ -156,10 +172,14 @@ def convert_records(
             n_osda_raw = _pick_first(raw, FIELD_ALIASES["n_osda"])
             n_si_raw = _pick_first(raw, FIELD_ALIASES["n_si"])
 
-            e_osda = float(e_osda_raw) * scale if e_osda_raw is not None else None
-            e_si = float(e_si_raw) * scale if e_si_raw is not None else None
-            n_osda = float(n_osda_raw) if n_osda_raw is not None else None
-            n_si = float(n_si_raw) if n_si_raw is not None else None
+            try:
+                e_osda = float(e_osda_raw) * scale if e_osda_raw is not None else None
+                e_si = float(e_si_raw) * scale if e_si_raw is not None else None
+                n_osda = float(n_osda_raw) if n_osda_raw is not None else None
+                n_si = float(n_si_raw) if n_si_raw is not None else None
+            except (TypeError, ValueError):
+                skipped += 1
+                continue
 
             # 尝试在双单位之间互推补全
             if e_osda is None and e_si is not None and n_osda and n_si:
@@ -167,7 +187,13 @@ def convert_records(
             if e_si is None and e_osda is not None and n_osda and n_si:
                 e_si = e_osda * (n_osda / n_si)
 
-            if not zeo or not smi or (e_osda is not None and not math.isfinite(e_osda)):
+            if (
+                not zeo
+                or not smi
+                or (e_osda is None and e_si is None)
+                or (e_osda is not None and not math.isfinite(e_osda))
+                or (e_si is not None and not math.isfinite(e_si))
+            ):
                 skipped += 1
                 continue
 
@@ -184,6 +210,10 @@ def convert_records(
                     resolved_cif_path = cif_index[cand.name]
             elif sid in cif_index:
                 resolved_cif_path = cif_index[sid]
+
+            if resolved_cif_path is None and cif_str is None and "z" not in raw:
+                skipped += 1
+                continue
 
             aligned: Dict[str, Any] = {
                 "sample_id": sid,
@@ -204,6 +234,7 @@ def convert_records(
                     aligned[arr_key] = raw[arr_key]
 
             fout.write(json.dumps(aligned, ensure_ascii=False) + "\n")
+            seen_sids.add(sid)
             zeolites_seen.add(zeo)
             written += 1
 

@@ -47,7 +47,19 @@ def resolve_device_and_amp(
     if dev.type != "cuda" or not amp:
         return dev, False, torch.float32, False
 
-    bf16_ok = bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+    # 仅在硬件原生支持 BF16 Tensor Core（Ampere sm_80 / Ada L4 sm_89 及以上）时启用 bfloat16；
+    # Turing T4 (sm_75) 自动走原生 FP16 Tensor Core + GradScaler，避免 PyTorch 2.x 软件模拟 BF16 降速。
+    bf16_ok = False
+    fn_bf16 = getattr(torch.cuda, "is_bf16_supported", None)
+    if callable(fn_bf16):
+        try:
+            bf16_ok = bool(fn_bf16(including_emulation=False))
+        except TypeError:
+            try:
+                major, _ = torch.cuda.get_device_capability(dev)
+                bf16_ok = bool(fn_bf16()) and int(major) >= 8
+            except Exception:
+                bf16_ok = bool(fn_bf16())
     dtype_str = str(amp_dtype).lower()
     if dtype_str in ("bf16", "bfloat16") and bf16_ok:
         return dev, True, torch.bfloat16, False
@@ -180,7 +192,20 @@ def initialize_readout_bias(
 def _autocast_ctx(device: torch.device, enabled: bool, dtype: torch.dtype) -> Any:
     if not enabled or device.type != "cuda":
         return nullcontext()
+    amp_mod = getattr(torch, "amp", None)
+    if amp_mod is not None and hasattr(amp_mod, "autocast"):
+        return amp_mod.autocast("cuda", enabled=True, dtype=dtype)
     return torch.cuda.amp.autocast(enabled=True, dtype=dtype)
+
+
+def _make_grad_scaler(enabled: bool) -> Any:
+    amp_mod = getattr(torch, "amp", None)
+    if amp_mod is not None and hasattr(amp_mod, "GradScaler"):
+        try:
+            return amp_mod.GradScaler("cuda", enabled=enabled)
+        except TypeError:
+            pass
+    return torch.cuda.amp.GradScaler(enabled=enabled)
 
 
 @torch.no_grad()
@@ -449,7 +474,7 @@ class Stage1Trainer:
             warmup_epochs=self.warmup_epochs,
             min_lr_ratio=self.min_lr / max(self.lr, 1e-12),
         )
-        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_scaler)
+        self.scaler = _make_grad_scaler(enabled=self.use_scaler)
 
         self.start_epoch = 1
         self.global_step = 0

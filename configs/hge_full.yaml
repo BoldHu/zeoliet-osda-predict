@@ -69,8 +69,8 @@ stage1:
   amp: true
   amp_dtype: "bf16"
   num_workers: 4
-  compile_model: true
-  compile_mode: "reduce-overhead"
+  compile_model: false   # 动态变长周期图节点/边数每批不同，关闭 reduce-overhead CUDA Graph 以防重编译崩溃
+  compile_mode: "default"
   save_every_epoch: true
 
 stage2:

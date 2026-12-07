@@ -88,8 +88,8 @@ def _filter_edges_by_cutoff(
 
     # 按接收节点分组后，仅保留每节点最近的 max_num_neighbors 条边
     dst = ei[1]
-    # 使用 (dst * 1000 + ed) 组合键一次全局排序实现完全向量化 top-k 过滤
-    sort_key = dst.float() * (cutoff + 1.0) + ed.float()
+    # 使用 double 组合键一次全局排序实现完全向量化精确 top-k 过滤
+    sort_key = dst.double() * (cutoff + 1.0) + ed.double()
     order = torch.argsort(sort_key)
     ei_s = ei[:, order]
     ed_s = ed[order]
@@ -108,7 +108,7 @@ def _build_triplet_indices(
     edge_vec: torch.Tensor,
     num_nodes: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """构建有向二跳三体线图索引 (e_kj -> e_ji) 与键角余弦 cos(theta_kji)。
+    """纯 PyTorch GPU 向量化构建有向二跳三体线图索引 (e_kj -> e_ji) 与键角余弦 cos(theta_kji)。
 
     输入 edge_index = [src, dst]，edge_vec[e] 指向 src（即 r_src - r_dst）。
     对中心原子 j：
@@ -122,35 +122,39 @@ def _build_triplet_indices(
         empty = torch.zeros((0,), dtype=torch.long, device=device)
         return empty, empty, torch.zeros((0,), dtype=edge_vec.dtype, device=device)
 
-    src_cpu = edge_index[0].detach().cpu().tolist()
-    dst_cpu = edge_index[1].detach().cpu().tolist()
+    src = edge_index[0]
+    dst = edge_index[1]
 
-    in_edges: List[List[int]] = [[] for _ in range(num_nodes)]
-    out_edges: List[List[int]] = [[] for _ in range(num_nodes)]
-    for e_id, (s, d) in enumerate(zip(src_cpu, dst_cpu)):
-        in_edges[d].append(e_id)
-        out_edges[s].append(e_id)
+    # 按接收原子 dst 分桶建立入边 CSR 索引（全张量运算，零 CPU 同步与零 Python 循环）
+    in_order = torch.argsort(dst)
+    in_deg = torch.bincount(dst, minlength=num_nodes)
+    in_ptr = torch.cumsum(in_deg, dim=0) - in_deg
 
-    t_e1: List[int] = []
-    t_e2: List[int] = []
-    for j in range(num_nodes):
-        ins = in_edges[j]
-        outs = out_edges[j]
-        if not ins or not outs:
-            continue
-        for e1 in ins:
-            k_node = src_cpu[e1]
-            for e2 in outs:
-                if dst_cpu[e2] != k_node:
-                    t_e1.append(e1)
-                    t_e2.append(e2)
-
-    if not t_e1:
+    # 每条出边 e2 = (j -> i) 对应的入边数即为 in_deg[j] = in_deg[src[e2]]
+    counts = in_deg[src]
+    total_cand = int(counts.sum().item())
+    if total_cand == 0:
         empty = torch.zeros((0,), dtype=torch.long, device=device)
         return empty, empty, torch.zeros((0,), dtype=edge_vec.dtype, device=device)
 
-    idx_e1 = torch.tensor(t_e1, dtype=torch.long, device=device)
-    idx_e2 = torch.tensor(t_e2, dtype=torch.long, device=device)
+    e2_ids = torch.arange(num_edges, device=device, dtype=torch.long)
+    cand_e2 = torch.repeat_interleave(e2_ids, counts)
+
+    e2_offsets = torch.cumsum(counts, dim=0) - counts
+    local_pos = torch.arange(total_cand, device=device, dtype=torch.long) - torch.repeat_interleave(
+        e2_offsets, counts
+    )
+    cand_in_slot = torch.repeat_interleave(in_ptr[src], counts) + local_pos
+    cand_e1 = in_order[cand_in_slot]
+
+    # 排除回溯边 (k == i, 即 src[e1] == dst[e2])
+    keep = src[cand_e1] != dst[cand_e2]
+    idx_e1 = cand_e1[keep]
+    idx_e2 = cand_e2[keep]
+
+    if idx_e1.numel() == 0:
+        empty = torch.zeros((0,), dtype=torch.long, device=device)
+        return empty, empty, torch.zeros((0,), dtype=edge_vec.dtype, device=device)
 
     v_jk = edge_vec[idx_e1].float()
     v_ji = -edge_vec[idx_e2].float()
