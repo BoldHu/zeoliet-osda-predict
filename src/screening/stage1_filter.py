@@ -17,6 +17,7 @@ import math
 import os
 import pickle
 import re
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from ..utils.colab_sync import atomic_save_json, load_yaml
+from ..utils.colab_sync import atomic_copy_file, atomic_save_json, load_yaml
 
 PathLike = Union[str, Path]
 
@@ -545,8 +546,14 @@ def run_stage1_screening_filter(
     }
     all_survivors: List[Dict[str, Any]] = []
 
+    try:
+        from tqdm.auto import tqdm
+    except Exception:  # pragma: no cover
+        tqdm = None
+
     if n_workers == 1 or len(chunks) <= 1:
-        for ch in chunks:
+        it = tqdm(chunks, total=len(chunks), desc="Stage1 初筛") if tqdm is not None and len(chunks) > 1 else chunks
+        for ch in it:
             res = _evaluate_chunk_worker((ch, worker_cfg, fw_specs))
             for k in total_stats:
                 total_stats[k] += int(res["stats"][k])
@@ -554,7 +561,10 @@ def run_stage1_screening_filter(
     else:
         tasks = [(ch, worker_cfg, fw_specs) for ch in chunks]
         with ProcessPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
-            for res in pool.map(_evaluate_chunk_worker, tasks):
+            mapped = pool.map(_evaluate_chunk_worker, tasks)
+            if tqdm is not None:
+                mapped = tqdm(mapped, total=len(tasks), desc=f"Stage1 多进程初筛 ({min(n_workers, len(tasks))}核)")
+            for res in mapped:
                 for k in total_stats:
                     total_stats[k] += int(res["stats"][k])
                 all_survivors.extend(res["survivors"])
@@ -574,23 +584,27 @@ def run_stage1_screening_filter(
 
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_local = out_p.parent / f".{out_p.name}.tmp.{os.getpid()}"
 
+    # 先写本地 /tmp 再经 Drive FUSE 安全的 atomic_copy_file 落盘，规避云盘隐藏临时文件 ENOENT
     saved_path = out_p
-    if out_p.suffix.lower() == ".parquet":
-        try:
-            df.to_parquet(tmp_local, index=False)
-            os.replace(tmp_local, out_p)
-        except Exception:
-            # 若精简本地环境未装 pyarrow，自动降级保存同名 .csv
-            if tmp_local.exists():
-                tmp_local.unlink(missing_ok=True)
-            saved_path = out_p.with_suffix(".csv")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="stage1_out_", suffix=out_p.suffix or ".parquet")
+    os.close(tmp_fd)
+    tmp_local = Path(tmp_name)
+    try:
+        if out_p.suffix.lower() == ".parquet":
+            try:
+                df.to_parquet(tmp_local, index=False)
+                atomic_copy_file(tmp_local, out_p, buffer_mb=8)
+            except Exception:
+                # 若精简本地环境未装 pyarrow，自动降级保存同名 .csv
+                saved_path = out_p.with_suffix(".csv")
+                df.to_csv(tmp_local, index=False)
+                atomic_copy_file(tmp_local, saved_path, buffer_mb=8)
+        else:
             df.to_csv(tmp_local, index=False)
-            os.replace(tmp_local, saved_path)
-    else:
-        df.to_csv(tmp_local, index=False)
-        os.replace(tmp_local, out_p)
+            atomic_copy_file(tmp_local, out_p, buffer_mb=8)
+    finally:
+        tmp_local.unlink(missing_ok=True)
 
     elapsed = time.perf_counter() - t0
     summary = {
