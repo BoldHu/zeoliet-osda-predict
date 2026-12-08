@@ -16,16 +16,21 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+import multiprocessing as mp
 import os
 import pickle
+import shutil
 import sqlite3
 import threading
+import time
+import warnings
 import zlib
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -429,9 +434,21 @@ class StreamingSingleLMDBWriter:
         return self
 
     def append(self, g: Dict[str, Any]) -> Dict[str, Any]:
+        return self.append_prepacked(
+            _pack_obj(g),
+            {
+                "sample_id": str(g.get("sample_id", "")),
+                "zeolite_code": str(g.get("zeolite_code", "UNK")),
+                "smiles": str(g.get("smiles", "")),
+                "y_osda": float(g["y_osda"]),
+                "y_si": float(g["y_si"]),
+            },
+        )
+
+    def append_prepacked(self, blob: bytes, brief_meta: Dict[str, Any]) -> Dict[str, Any]:
+        """直接写入工作进程已预压缩好的图字节流，消除主进程序列化与压缩瓶颈。"""
         idx = self.count
         key_str = f"{idx:08d}"
-        blob = _pack_obj(g)
         if self._txn is not None:
             self._txn.put(key_str.encode("ascii"), blob)
             if (idx + 1) % self.commit_interval == 0:
@@ -442,21 +459,21 @@ class StreamingSingleLMDBWriter:
             if (idx + 1) % self.commit_interval == 0:
                 self._sqlite_conn.commit()
 
-        smi = str(g.get("smiles", ""))
-        zeo = str(g.get("zeolite_code", "UNK"))
+        smi = str(brief_meta.get("smiles", ""))
+        zeo = str(brief_meta.get("zeolite_code", "UNK"))
         can = self._can_cache.get(smi)
         if can is None:
             can = canonicalize_smiles(smi)
             self._can_cache[smi] = can
         meta_row = {
             "idx": idx,
-            "sample_id": str(g.get("sample_id", f"s_{idx:06d}")),
+            "sample_id": str(brief_meta.get("sample_id") or f"s_{idx:06d}"),
             "zeolite_code": zeo,
             "smiles": smi,
             "canonical_smiles": can,
             "pair_key": make_pair_key(zeo, can),
-            "y_osda": float(g["y_osda"]),
-            "y_si": float(g["y_si"]),
+            "y_osda": float(brief_meta["y_osda"]),
+            "y_si": float(brief_meta["y_si"]),
         }
         self.sample_meta.append(meta_row)
         self.count += 1
@@ -488,6 +505,217 @@ class StreamingSingleLMDBWriter:
             self._env = None
             self._txn = None
             self._sqlite_conn = None
+
+
+_SPAWN_GRAPH_BUILDER: Optional[MICGraphBuilder] = None
+
+
+def _init_spawn_graph_worker(cfg_dict: Dict[str, Any]) -> None:
+    """独立 spawn 子进程初始化：强制单线程 BLAS（防多进程线程争抢/死锁）并静音 pymatgen 常规警告。"""
+    global _SPAWN_GRAPH_BUILDER
+    for env_k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_k] = "1"
+    warnings.filterwarnings("ignore", category=UserWarning, module="pymatgen")
+    _SPAWN_GRAPH_BUILDER = MICGraphBuilder.from_config(cfg_dict)
+
+
+def _worker_build_and_pack_line(line: str) -> Optional[Tuple[bytes, Dict[str, Any]]]:
+    """子进程完成 JSON 解析 -> MIC 构图 -> 紧凑 zlib 压缩，主进程仅负责零计算写入 LMDB。"""
+    b = _SPAWN_GRAPH_BUILDER
+    if b is None:
+        return None
+    try:
+        rec = json.loads(line)
+        if "z" in rec and "pos" in rec and "cell" in rec:
+            g = b.build_from_arrays(
+                z=np.asarray(rec["z"], dtype=np.int64),
+                pos=np.asarray(rec["pos"], dtype=np.float64),
+                cell=np.asarray(rec["cell"], dtype=np.float64),
+                smiles=rec["smiles"],
+                zeolite_code=rec["zeolite_code"],
+                sample_id=rec["sample_id"],
+                y_osda=rec.get("binding_energy_osda"),
+                y_si=rec.get("binding_energy_si"),
+                n_osda=rec.get("n_osda"),
+                n_si=rec.get("n_si"),
+            )
+        elif "cif_path" in rec or "cif_str" in rec:
+            src_struct = rec.get("cif_path") or rec.get("cif_str")
+            g = b.build_from_structure(
+                src_struct,
+                smiles=rec["smiles"],
+                zeolite_code=rec["zeolite_code"],
+                sample_id=rec["sample_id"],
+                y_osda=rec.get("binding_energy_osda"),
+                y_si=rec.get("binding_energy_si"),
+                n_osda=rec.get("n_osda"),
+                n_si=rec.get("n_si"),
+            )
+        else:
+            return None
+
+        blob = _pack_obj(g)
+        brief = {
+            "sample_id": str(g.get("sample_id", "")),
+            "zeolite_code": str(g.get("zeolite_code", "UNK")),
+            "smiles": str(g.get("smiles", "")),
+            "y_osda": float(g["y_osda"]),
+            "y_si": float(g["y_si"]),
+        }
+        return blob, brief
+    except Exception:
+        return None
+
+
+def _iter_jsonl_nonempty_lines(jsonl_path: Path, max_n: Optional[int] = None) -> Iterator[str]:
+    emitted = 0
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for raw_ln in fh:
+            s = raw_ln.strip()
+            if not s:
+                continue
+            yield s
+            emitted += 1
+            if max_n is not None and emitted >= max_n:
+                break
+
+
+def build_single_lmdb_from_jsonl(
+    aligned_jsonl: PathLike,
+    lmdb_dst: PathLike,
+    cfg: Dict[str, Any],
+    max_n: Optional[int] = None,
+    map_size_gb: float = 24.0,
+    num_workers: Optional[int] = None,
+    chunksize: int = 16,
+    log_every: int = 2000,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """高吞吐、防死锁（spawn + 单线程 OpenBLAS）、低内存流式构建单构象 MIC 图 LMDB。
+
+    解决 Linux 上 `import torch` 后 `fork` 触发的 OpenBLAS 死锁，以及 `ex.map` 预排队全量
+    字典导致的高内存阻塞与 VS Code `tqdm.auto` widget 不显示进度条问题。
+    返回 `(records_meta, skipped)`。
+    """
+    src = Path(aligned_jsonl)
+    dst = Path(lmdb_dst)
+    if dst.exists():
+        shutil.rmtree(dst)
+
+    # 先快速统计总行数以便计算实时百分比与 ETA
+    total_lines = 0
+    with src.open("rb") as fh:
+        for raw_ln in fh:
+            if raw_ln.strip():
+                total_lines += 1
+                if max_n is not None and total_lines >= max_n:
+                    break
+
+    if num_workers is None:
+        num_workers = min(max(1, (os.cpu_count() or 2) - 1), 8)
+    num_workers = max(1, int(num_workers))
+    if total_lines < 200:
+        num_workers = 1
+
+    print(
+        f"[LMDB-Build] 开始流式构建 MIC 周期异质图: 总计 {total_lines:,} 条 | "
+        f"并行进程={num_workers} (spawn 防死锁) -> {dst}",
+        flush=True,
+    )
+
+    records_meta: List[Dict[str, Any]] = []
+    skipped = 0
+    processed = 0
+    t0 = time.perf_counter()
+
+    # 创建 spawn 进程池前在父进程临时限制 BLAS 线程数，确保子进程加载 NumPy 前即生效
+    blas_keys = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    saved_env = {k: os.environ.get(k) for k in blas_keys}
+    for k in blas_keys:
+        os.environ[k] = "1"
+
+    try:
+        with StreamingSingleLMDBWriter(dst, map_size_gb=map_size_gb, commit_interval=1000) as writer:
+            line_iter = _iter_jsonl_nonempty_lines(src, max_n=max_n)
+            if num_workers > 1:
+                ctx = mp.get_context("spawn")
+                with ctx.Pool(
+                    processes=num_workers,
+                    initializer=_init_spawn_graph_worker,
+                    initargs=(cfg,),
+                ) as pool:
+                    # 每次仅向进程池送入有界批次（~1000 行），严控队列内存 < 30 MB 且保持样本顺序确定
+                    batch_cap = max(256, num_workers * max(1, int(chunksize)) * 8)
+                    while True:
+                        batch_lines = list(itertools.islice(line_iter, batch_cap))
+                        if not batch_lines:
+                            break
+                        for res in pool.imap(_worker_build_and_pack_line, batch_lines, chunksize=max(1, int(chunksize))):
+                            processed += 1
+                            if res is None:
+                                skipped += 1
+                            else:
+                                blob, brief = res
+                                m_row = writer.append_prepacked(blob, brief)
+                                records_meta.append(
+                                    {
+                                        "sample_id": m_row["sample_id"],
+                                        "zeolite_code": m_row["zeolite_code"],
+                                        "smiles": m_row["smiles"],
+                                    }
+                                )
+                            if processed % log_every == 0 or processed == total_lines:
+                                elapsed = max(time.perf_counter() - t0, 1e-3)
+                                rate = processed / elapsed
+                                eta_min = (total_lines - processed) / max(rate, 1e-6) / 60.0
+                                pct = 100.0 * processed / max(total_lines, 1)
+                                print(
+                                    f"[LMDB-Build] {processed:,}/{total_lines:,} ({pct:5.1f}%) | "
+                                    f"速度 {rate:6.1f} 图/s | 已耗时 {elapsed / 60.0:.1f} min | "
+                                    f"预计剩余 {eta_min:.1f} min | 跳过 {skipped}",
+                                    flush=True,
+                                )
+            else:
+                _init_spawn_graph_worker(cfg)
+                for ln in line_iter:
+                    res = _worker_build_and_pack_line(ln)
+                    processed += 1
+                    if res is None:
+                        skipped += 1
+                    else:
+                        blob, brief = res
+                        m_row = writer.append_prepacked(blob, brief)
+                        records_meta.append(
+                            {
+                                "sample_id": m_row["sample_id"],
+                                "zeolite_code": m_row["zeolite_code"],
+                                "smiles": m_row["smiles"],
+                            }
+                        )
+                    if processed % log_every == 0 or processed == total_lines:
+                        elapsed = max(time.perf_counter() - t0, 1e-3)
+                        rate = processed / elapsed
+                        eta_min = (total_lines - processed) / max(rate, 1e-6) / 60.0
+                        pct = 100.0 * processed / max(total_lines, 1)
+                        print(
+                            f"[LMDB-Build] {processed:,}/{total_lines:,} ({pct:5.1f}%) | "
+                            f"速度 {rate:6.1f} 图/s | 已耗时 {elapsed / 60.0:.1f} min | "
+                            f"预计剩余 {eta_min:.1f} min | 跳过 {skipped}",
+                            flush=True,
+                        )
+    finally:
+        for k, old_v in saved_env.items():
+            if old_v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old_v
+
+    total_elapsed = time.perf_counter() - t0
+    print(
+        f"[LMDB-Build] 构图全部完成: 成功 {len(records_meta):,} 条, 跳过 {skipped} 条, "
+        f"总耗时 {total_elapsed / 60.0:.2f} min",
+        flush=True,
+    )
+    return records_meta, skipped
 
 
 def write_multi_pose_lmdb(
