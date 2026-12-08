@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -182,14 +182,34 @@ class DecoupledGraphAttentionLayer(nn.Module):
         self,
         edge_feat: torch.Tensor,
         edge_regime: torch.Tensor,
+        regime_slices: Optional[Tuple[Tuple[int, int], ...]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self.use_decoupled_attention:
             bias = self.bias_shared(edge_feat)
             gate = torch.sigmoid(self.gate_shared(edge_feat))
             return bias, gate
 
-        num_edges = edge_feat.shape[0]
         dtype = edge_feat.dtype
+        # 快速连续切片通道：边已在骨干入口按 edge_regime 排好序，零 GPU↔CPU 同步、零随机掩码散射
+        if regime_slices is not None:
+            bias_parts = []
+            gate_parts = []
+            for tau, (s, e) in enumerate(regime_slices):
+                if e > s:
+                    ef_tau = edge_feat[s:e]
+                    bias_parts.append(self.bias_projs[tau](ef_tau).to(dtype))
+                    gate_parts.append(torch.sigmoid(self.gate_projs[tau](ef_tau)).to(dtype))
+            if not bias_parts:
+                device = edge_feat.device
+                return (
+                    torch.zeros((0, self.num_heads), dtype=dtype, device=device),
+                    torch.zeros((0, self.hidden_dim), dtype=dtype, device=device),
+                )
+            if len(bias_parts) == 1:
+                return bias_parts[0], gate_parts[0]
+            return torch.cat(bias_parts, dim=0), torch.cat(gate_parts, dim=0)
+
+        num_edges = edge_feat.shape[0]
         device = edge_feat.device
         bias = torch.zeros((num_edges, self.num_heads), dtype=dtype, device=device)
         gate = torch.zeros((num_edges, self.hidden_dim), dtype=dtype, device=device)
@@ -210,6 +230,7 @@ class DecoupledGraphAttentionLayer(nn.Module):
         edge_feat: torch.Tensor,
         edge_envelope: torch.Tensor,
         edge_regime: torch.Tensor,
+        regime_slices: Optional[Tuple[Tuple[int, int], ...]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """执行一层 Pre-LN 解耦图注意力更新与 SwiGLU 残差前馈。
 
@@ -240,7 +261,9 @@ class DecoupledGraphAttentionLayer(nn.Module):
         q_dst = q[dst].view(num_edges, self.num_heads, self.head_dim)
         k_src = k[src].view(num_edges, self.num_heads, self.head_dim)
 
-        bias, gate = self._compute_edge_bias_and_gate(edge_feat, edge_regime)
+        bias, gate = self._compute_edge_bias_and_gate(
+            edge_feat, edge_regime, regime_slices=regime_slices
+        )
 
         # 多头缩放点积 + 域专用径向偏置（算完 logits 立刻释放 q_dst / k_src，再展开 v_src 降低单层峰值显存）
         logits = (q_dst * k_src).sum(dim=-1) * self.scale + bias  # [E, H]

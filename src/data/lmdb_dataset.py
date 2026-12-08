@@ -1031,7 +1031,7 @@ class SingleConformerLMDBDataset(Dataset):
         indices: Optional[Sequence[int]] = None,
         perturber: Optional[RigidBodyPosePerturber] = None,
         perturb_prob: float = 0.0,
-        prefer_pyg: bool = True,
+        prefer_pyg: bool = False,
     ) -> None:
         self.reader = _KVReader(lmdb_path)
         self.meta = self.reader.get("__meta__")

@@ -30,9 +30,9 @@ graph:
 
 model:
   name: "HGEFormer"
-  hidden_dim: 256
-  num_layers: 4
-  num_heads: 8
+  hidden_dim: 192
+  num_layers: 3
+  num_heads: 6
   ffn_multiplier: 2.67
   num_rbf: 32
   envelope_p: 5
@@ -49,7 +49,7 @@ model:
   beta_init: 0.15
   beta_min: 0.01
   grad_checkpointing: false         # L4 (24 GB) 关闭重计算全速 BF16 训练
-  auto_checkpoint_edges: 600000     # 仅在极少数超大单胞批 (>60 万边) 时自动单批保护，99.5% 正常批全速零开销
+  auto_checkpoint_edges: 900000     # D=192/L=3 下显存骤降 ~55%，仅极端超大边批 (>90 万边) 自动单批兜底
 
 loss:
   huber_delta: 5.0
@@ -58,16 +58,16 @@ loss:
   rank_margin: 1.0
 
 stage1:
-  epochs: 90
-  batch_size: 16
-  grad_accum_steps: 8   # 有效批大小 = 128（L4 22 GiB 上峰值显存 ~10.5 GiB，零重计算降速且绝不 OOM）
-  lr: 5.0e-4
+  epochs: 35
+  batch_size: 32
+  grad_accum_steps: 4   # 有效批大小 = 128（D=192/L=3 在 L4 上约占 11~14 GiB，拉满 BF16 吞吐且绝不 OOM）
+  lr: 8.0e-4
   min_lr: 1.0e-6
   weight_decay: 1.0e-4
   betas: [0.9, 0.999]
-  warmup_epochs: 5
+  warmup_epochs: 2
   max_grad_norm: 1.0
-  patience: 15
+  patience: 7
   amp: true
   amp_dtype: "bf16"
   num_workers: 4
@@ -80,16 +80,16 @@ stage2:
   k_poses: 8
   k_min_subsample: 4
   k_max_subsample: 8
-  epochs: 25
-  set_batch_size: 4     # 单步 4 x 8 = 32 个复合物图，配合 grad_accum_steps=4 保持等效 16 组且 L4 稳不 OOM
-  grad_accum_steps: 4
+  epochs: 15
+  set_batch_size: 8     # 单步 8 x 8 = 64 个复合物图，配合 grad_accum_steps=2 保持等效 16 组（L4 满速零 OOM）
+  grad_accum_steps: 2
   backbone_lr: 5.0e-5
   head_lr: 5.0e-4
   min_lr: 1.0e-6
   weight_decay: 1.0e-4
   warmup_epochs: 2
   max_grad_norm: 1.0
-  patience: 8
+  patience: 5
   amp: true
   amp_dtype: "bf16"
   perturb_trans_angstrom: 0.35

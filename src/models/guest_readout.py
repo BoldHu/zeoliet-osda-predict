@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -95,6 +95,7 @@ class InterfacialGuestReadout(nn.Module):
         n_osda: torch.Tensor,
         n_si: torch.Tensor,
         return_atom_contributions: bool = False,
+        gh_slice: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         """计算单构象双单位结合能预测与客体池化表征。"""
         h_norm = self.final_norm(h)
@@ -117,10 +118,16 @@ class InterfacialGuestReadout(nn.Module):
 
         if self.use_guest_readout:
             # 抽取 GH（客 ← 主，src=Host u, dst=Guest g）跨界边构建孔壁限域上下文 c_g
-            gh_mask = edge_regime == REGIME_GH
-            gh_edges = edge_index[:, gh_mask]
-            gh_ef = edge_feat[gh_mask]
-            gh_raw_alpha = last_attn_weights[gh_mask].float().clamp_min(0.0)
+            if gh_slice is not None:
+                s_gh, e_gh = gh_slice
+                gh_edges = edge_index[:, s_gh:e_gh]
+                gh_ef = edge_feat[s_gh:e_gh]
+                gh_raw_alpha = last_attn_weights[s_gh:e_gh].float().clamp_min(0.0)
+            else:
+                gh_mask = edge_regime == REGIME_GH
+                gh_edges = edge_index[:, gh_mask]
+                gh_ef = edge_feat[gh_mask]
+                gh_raw_alpha = last_attn_weights[gh_mask].float().clamp_min(0.0)
 
             c_g = torch.zeros((num_nodes, self.hidden_dim), dtype=h_norm.dtype, device=h_norm.device)
             gh_norm_alpha = torch.zeros_like(gh_raw_alpha)

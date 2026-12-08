@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -262,9 +262,31 @@ class HGEFormer(nn.Module):
         )
 
         h = self.node_embedding(batch.z, batch.atom_role, batch.chem_feat)
-        edge_feat, edge_envelope = self.radial_basis(batch.edge_dist, batch.edge_regime)
 
-        num_edges = int(batch.edge_dist.shape[0])
+        edge_index = batch.edge_index
+        edge_dist = batch.edge_dist
+        edge_regime = batch.edge_regime
+        num_edges = int(edge_dist.shape[0])
+
+        # 一次性按交互域 (0:HH, 1:GG, 2:HG, 3:GH) 重排为连续内存切片，
+        # 彻底消除全部注意力层与读出层中的 48+ 次布尔掩码 GPU↔CPU 同步与随机散射开销
+        regime_slices: Optional[Tuple[Tuple[int, int], ...]] = None
+        if num_edges > 0 and (self.use_decoupled_attention or self.use_guest_readout):
+            perm = torch.argsort(edge_regime, stable=False)
+            edge_index = edge_index[:, perm]
+            edge_dist = edge_dist[perm]
+            edge_regime = edge_regime[perm]
+            counts = torch.bincount(edge_regime, minlength=4).tolist()
+            c0, c1, c2, c3 = int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3])
+            regime_slices = (
+                (0, c0),
+                (c0, c0 + c1),
+                (c0 + c1, c0 + c1 + c2),
+                (c0 + c1 + c2, c0 + c1 + c2 + c3),
+            )
+
+        edge_feat, edge_envelope = self.radial_basis(edge_dist, edge_regime)
+
         last_alpha = torch.zeros((num_edges,), dtype=h.dtype, device=device)
         auto_ckpt = (self.auto_checkpoint_edges > 0) and (num_edges > self.auto_checkpoint_edges)
         use_ckpt = (
@@ -280,33 +302,37 @@ class HGEFormer(nn.Module):
                     layer,
                     h,
                     batch.is_guest,
-                    batch.edge_index,
+                    edge_index,
                     edge_feat,
                     edge_envelope,
-                    batch.edge_regime,
+                    edge_regime,
+                    regime_slices,
                     use_reentrant=False,
                 )
             else:
                 h, last_alpha = layer(
                     h=h,
                     is_guest=batch.is_guest,
-                    edge_index=batch.edge_index,
+                    edge_index=edge_index,
                     edge_feat=edge_feat,
                     edge_envelope=edge_envelope,
-                    edge_regime=batch.edge_regime,
+                    edge_regime=edge_regime,
+                    regime_slices=regime_slices,
                 )
 
+        gh_slice = regime_slices[3] if regime_slices is not None else None
         return self.readout(
             h=h,
             is_guest=batch.is_guest,
             batch=batch_idx,
-            edge_index=batch.edge_index,
+            edge_index=edge_index,
             edge_feat=edge_feat,
-            edge_regime=batch.edge_regime,
+            edge_regime=edge_regime,
             last_attn_weights=last_alpha,
             n_osda=batch.n_osda.view(-1),
             n_si=batch.n_si.view(-1),
             return_atom_contributions=return_atom_contributions,
+            gh_slice=gh_slice,
         )
 
     def forward(
