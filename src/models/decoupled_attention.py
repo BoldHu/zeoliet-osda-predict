@@ -239,19 +239,21 @@ class DecoupledGraphAttentionLayer(nn.Module):
 
         q_dst = q[dst].view(num_edges, self.num_heads, self.head_dim)
         k_src = k[src].view(num_edges, self.num_heads, self.head_dim)
-        v_src = v[src].view(num_edges, self.num_heads, self.head_dim)
 
         bias, gate = self._compute_edge_bias_and_gate(edge_feat, edge_regime)
-        gate_mh = gate.view(num_edges, self.num_heads, self.head_dim)
 
-        # 多头缩放点积 + 域专用径向偏置
+        # 多头缩放点积 + 域专用径向偏置（算完 logits 立刻释放 q_dst / k_src，再展开 v_src 降低单层峰值显存）
         logits = (q_dst * k_src).sum(dim=-1) * self.scale + bias  # [E, H]
+        del q_dst, k_src
         alpha = envelope_segment_softmax(logits, edge_envelope, dst, num_nodes)  # [E, H]
         mean_alpha = alpha.mean(dim=-1)  # [E]
 
         alpha_drop = self.attn_dropout(alpha)
+        v_src = v[src].view(num_edges, self.num_heads, self.head_dim)
+        gate_mh = gate.view(num_edges, self.num_heads, self.head_dim)
         # 边特征门控调制值向量：alpha_ij * (V_j ⊙ g_tau(e_ij))
         msg = (v_src * gate_mh) * alpha_drop.unsqueeze(-1)  # [E, H, d_h]
+        del v_src, gate_mh
         msg_flat = msg.reshape(num_edges, self.hidden_dim)
 
         agg = torch.zeros((num_nodes, self.hidden_dim), dtype=msg_flat.dtype, device=h.device)

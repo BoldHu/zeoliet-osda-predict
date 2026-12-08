@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint as torch_grad_checkpoint
 
 from ..utils.colab_sync import load_yaml
 from .boltzmann_pool import BoltzmannPool, VALID_POOL_MODES
@@ -115,6 +116,7 @@ class HGEFormer(nn.Module):
         use_clash_gate: bool = True,
         beta_init: float = 0.15,
         beta_min: float = 0.01,
+        grad_checkpointing: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
@@ -125,6 +127,7 @@ class HGEFormer(nn.Module):
         self.use_decoupled_attention = bool(use_decoupled_attention)
         self.use_guest_readout = bool(use_guest_readout)
         self.use_clash_gate = bool(use_clash_gate)
+        self.grad_checkpointing = bool(grad_checkpointing)
 
         self.node_embedding = AtomRoleChemEmbedding(
             hidden_dim=self.hidden_dim,
@@ -215,6 +218,7 @@ class HGEFormer(nn.Module):
             use_clash_gate=bool(m.get("use_clash_gate", True)),
             beta_init=float(m.get("beta_init", 0.15)),
             beta_min=float(m.get("beta_min", 0.01)),
+            grad_checkpointing=bool(m.get("grad_checkpointing", False)),
         )
 
     @classmethod
@@ -258,15 +262,34 @@ class HGEFormer(nn.Module):
         edge_feat, edge_envelope = self.radial_basis(batch.edge_dist, batch.edge_regime)
 
         last_alpha = torch.zeros((batch.edge_dist.shape[0],), dtype=h.dtype, device=device)
+        use_ckpt = (
+            self.grad_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and h.requires_grad
+            and device.type == "cuda"
+        )
         for layer in self.layers:
-            h, last_alpha = layer(
-                h=h,
-                is_guest=batch.is_guest,
-                edge_index=batch.edge_index,
-                edge_feat=edge_feat,
-                edge_envelope=edge_envelope,
-                edge_regime=batch.edge_regime,
-            )
+            if use_ckpt:
+                h, last_alpha = torch_grad_checkpoint(
+                    layer,
+                    h,
+                    batch.is_guest,
+                    batch.edge_index,
+                    edge_feat,
+                    edge_envelope,
+                    batch.edge_regime,
+                    use_reentrant=False,
+                )
+            else:
+                h, last_alpha = layer(
+                    h=h,
+                    is_guest=batch.is_guest,
+                    edge_index=batch.edge_index,
+                    edge_feat=edge_feat,
+                    edge_envelope=edge_envelope,
+                    edge_regime=batch.edge_regime,
+                )
 
         return self.readout(
             h=h,

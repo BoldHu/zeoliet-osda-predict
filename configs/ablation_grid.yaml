@@ -13,8 +13,8 @@ experiment:
   stage2_epochs_full: 20
   k_poses_smoke: 5
   k_poses_full: 8
-  batch_size: 64
-  grad_accum_steps: 2
+  batch_size: 16
+  grad_accum_steps: 8
   lr: 5.0e-4
   min_lr: 1.0e-6
   weight_decay: 1.0e-4
@@ -36,6 +36,7 @@ shared_architecture:
   attention_dropout: 0.05
   beta_init: 0.15
   beta_min: 0.01
+  grad_checkpointing: true
 
 models:
   model_A:
