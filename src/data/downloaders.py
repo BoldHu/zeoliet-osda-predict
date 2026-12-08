@@ -45,6 +45,10 @@ IZA_CIF_URL_TEMPLATE = "https://europe.iza-structure.org/IZA-SC/cif/{code}.cif"
 # Zenodo 15657107 提供涵盖 214 种 IZA 拓扑的公开直链分子筛-OSDA 结合能完整数据库与 MoLeR 扩展集
 OSDB_MDF_DOI = "10.18126/c5z9-zej7"
 OSDB_PORTAL_URL = "https://zeodb.mit.edu/index"
+# MIT OSDB (Schwalbe-Koda et al., Science 2021) 官方 MDF Foundry 免认证公开直链 (1.64 GB JSONL, ~112,426 条)
+OSDB_MDF_JSON_URL = (
+    "https://data.materialsdatafacility.org/foundry/foundry_osdb_v1.1/data/osdb.json"
+)
 ZENODO_EXTENDED_RECORD_ID = "15657107"
 ZEOBIND_GITHUB_URL = "https://github.com/learningmatter-mit/zeobind"
 ZEOBIND_MDF_DOI = "10.18126/trpy-er69"
@@ -205,7 +209,16 @@ def download_file_resumable(
         print(f"[downloaders] 已有文件 MD5 不匹配 ({actual_md5} != {expected_md5})，重新下载。")
         dest.unlink()
 
-    part = dest.with_suffix(dest.suffix + ".part")
+    # 若目标位于 Google Drive FUSE，先在本地 /tmp 断点续传再原子拷贝回云盘，杜绝 Drive FUSE .part ENOENT
+    dest_str = str(dest).replace("\\", "/")
+    use_local_stage = dest_str.startswith("/content/drive/")
+    if use_local_stage:
+        stage_dir = Path(tempfile.gettempdir()) / "zeohge_dl_stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        url_tag = hashlib.md5(url.encode("utf-8")).hexdigest()[:8]
+        part = stage_dir / f"{dest.name}.{url_tag}.part"
+    else:
+        part = dest.parent / f"{dest.name}.part"
     last_err: Optional[Exception] = None
 
     for attempt in range(1, max_retries + 1):
@@ -215,6 +228,8 @@ def download_file_resumable(
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
 
+            t_dl = time.perf_counter()
+            next_log_mb = 200.0
             with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
                 if resp.status_code == 416 and existing_size > 0:
                     # 断点位置已到文件末尾
@@ -223,10 +238,28 @@ def download_file_resumable(
                     resp.raise_for_status()
                     is_partial = resp.status_code == 206 and existing_size > 0
                     mode = "ab" if is_partial else "wb"
+                    cl_hdr = resp.headers.get("content-length")
+                    total_expected = (
+                        existing_size + int(cl_hdr)
+                        if (is_partial and cl_hdr and cl_hdr.isdigit())
+                        else (int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else 0)
+                    )
+                    written_bytes = existing_size if is_partial else 0
                     with part.open(mode) as fh:
                         for chunk in resp.iter_content(chunk_size=chunk_size):
                             if chunk:
                                 fh.write(chunk)
+                                written_bytes += len(chunk)
+                                mb_now = written_bytes / (1024 * 1024)
+                                if mb_now >= next_log_mb:
+                                    tot_str = f"/{total_expected / (1024 * 1024):.0f} MB" if total_expected > 0 else " MB"
+                                    speed = mb_now / max(time.perf_counter() - t_dl, 1e-3)
+                                    print(f"[downloaders] {dest.name} 下载进度: {mb_now:.0f}{tot_str} ({speed:.1f} MB/s)")
+                                    next_log_mb += 200.0
+                    if total_expected > 0 and part.stat().st_size < total_expected:
+                        raise IOError(
+                            f"下载连接提前中断 ({part.stat().st_size:,} < {total_expected:,} bytes)，将自动断点续传"
+                        )
 
             if expected_md5 is not None:
                 got_md5 = compute_md5(part)
@@ -236,7 +269,11 @@ def download_file_resumable(
                         f"下载文件 MD5 校验失败 ({url}): 期望 {expected_md5}，实得 {got_md5}"
                     )
 
-            os.replace(part, dest)
+            if use_local_stage:
+                atomic_copy_file(part, dest, buffer_mb=16)
+                part.unlink(missing_ok=True)
+            else:
+                os.replace(part, dest)
             size_mb = dest.stat().st_size / (1024 * 1024)
             print(f"[downloaders] 下载完成: {dest.name} ({size_mb:.2f} MB)")
             return dest
@@ -380,7 +417,13 @@ def prepare_osdb_dataset(
     smoke_size: int = 500,
     seed: int = 42,
 ) -> Path:
-    """准备 OSDB / 扩展分子筛-OSDA 原始数据集（优先云盘复用，full 模式自动从 Zenodo 15657107 拉取）。"""
+    """准备正版 MIT OSDB (Science 2021, ~112,426 条) 原始数据集。
+
+    - full 模式：优先复用云盘 `raw_data/osdb/osdb.json`；若尚未下载，自动从 Materials Data Facility
+      官方公开直链 (`foundry_osdb_v1.1/data/osdb.json`, 1.64 GB) 断点续传拉取并直接返回该 JSONL 文件路径，
+      严禁将 Zenodo 15657107 扩展包 (`AllData.zip`) 混入 OSDB 主训练集。
+    - smoke 模式：直接复用/生成物理微型离线验证集（免等待大文件下载）。
+    """
     target_dir = Path(raw_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -389,58 +432,49 @@ def prepare_osdb_dataset(
         extract_archive(existing_archive, target_dir)
         return target_dir
 
-    # 检查目录内是否已有完整压缩包（如 AllData.zip）——保持单压缩包驻留云盘，避免向 Drive FUSE 解压十万小文件
-    local_archives = [
-        p for p in target_dir.iterdir()
-        if p.is_file() and p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))
-    ]
-    if local_archives and not fallback_offline_smoke:
-        print(f"[downloaders] 检测到云盘已缓存原始数据集归档 ({[a.name for a in local_archives]})，将在本地 SSD 高速解压。")
-        return target_dir
-
-    # 检查目录内是否已有真实解压或上传的数据文件（full 模式严格排除 offline_smoke_osdb 合成目录）
-    ready_files = [
-        p for p in target_dir.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in {".json", ".jsonl", ".csv", ".parquet", ".cif"}
-        and ("offline_smoke_osdb" not in p.parts)
-    ]
-    if ready_files:
-        print(f"[downloaders] 检测到本地/云盘已存在真实 OSDB 数据 ({len(ready_files)} 个文件): {target_dir}")
-        return target_dir
-
-    if local_archives:
-        return target_dir
-
-    # smoke 模式若未预先放置真实数据，直接快速生成/复用物理微型验证集（免等待数 GB 下载）
+    # smoke 模式若未显式指定外部来源，直接快速生成/复用物理微型验证集（免等待 1.64 GB 下载）
     if fallback_offline_smoke and not zenodo_record_id and not download_url:
         smoke_dir = target_dir / "offline_smoke_osdb"
         smoke_manifest = smoke_dir / "manifest.jsonl"
         if smoke_manifest.exists() and count_file_lines(smoke_manifest) >= smoke_size:
             print(f"[downloaders] 复用已有 smoke 物理微型验证集: {smoke_manifest}")
             return smoke_dir
-        print("[downloaders] smoke 预演模式且云盘尚未放置全量 OSDB，生成物理微型离线验证集...")
+        print("[downloaders] smoke 预演模式，生成物理微型离线验证集...")
         return generate_offline_smoke_dataset(smoke_dir, num_samples=smoke_size, seed=seed)
 
-    # full 模式（或显式指定来源）：单压缩包下载到云盘并 MD5 校验，不直接向 Drive FUSE 展开十万小文件
+    # 若显式指定了自定义下载链接或 Zenodo 记录 ID，则按显式参数执行
     if download_url:
-        download_file_resumable(download_url, target_dir / "osdb_archive.zip")
+        fname = download_url.rstrip("/").split("/")[-1] or "osdb_data.json"
+        return download_file_resumable(download_url, target_dir / fname)
+
+    if zenodo_record_id:
+        print(f"[downloaders] 按显式参数从 Zenodo 记录 {zenodo_record_id} 拉取归档...")
+        download_zenodo_record(zenodo_record_id, target_dir, verify_md5=True, extract_archives=False)
         return target_dir
 
-    rec_id = zenodo_record_id or ZENODO_EXTENDED_RECORD_ID
+    # full 模式默认：严格使用正版 MIT OSDB (DOI 10.18126/c5z9-zej7, foundry_osdb_v1.1/data/osdb.json)
+    osdb_json = target_dir / "osdb.json"
+    if osdb_json.exists() and osdb_json.stat().st_size > 100 * 1024 * 1024:
+        size_mb = osdb_json.stat().st_size / (1024 * 1024)
+        print(f"[downloaders] 检测到云盘已缓存正版 MIT OSDB 基准库: {osdb_json} ({size_mb:.1f} MB)")
+        return osdb_json
+
     try:
-        print(f"[downloaders] 正在从 Zenodo 记录 {rec_id} 自动拉取真实分子筛-OSDA 结合能数据库（单归档落盘云盘）...")
-        download_zenodo_record(rec_id, target_dir, verify_md5=True, extract_archives=False)
-        return target_dir
+        print(
+            f"[downloaders] 正在从 Materials Data Facility (DOI: {OSDB_MDF_DOI}) "
+            f"自动拉取正版 MIT OSDB (Science 2021, 1.64 GB, ~112,426 条) -> {osdb_json} ..."
+        )
+        return download_file_resumable(OSDB_MDF_JSON_URL, osdb_json, timeout=90, max_retries=4)
     except Exception as exc:
         if fallback_offline_smoke:
             print(f"[downloaders] 在线下载不可用 ({exc})，回退生成物理微型离线 smoke 验证集...")
             return generate_offline_smoke_dataset(target_dir / "offline_smoke_osdb", num_samples=smoke_size, seed=seed)
         raise RuntimeError(
-            f"未能自动下载真实 OSDB 数据集 ({exc})。\n"
-            f"请手动下载并上传至云盘 {target_dir}：\n"
-            f"  1) Zenodo 15657107 公开直链库: https://zenodo.org/records/{ZENODO_EXTENDED_RECORD_ID}\n"
-            f"  2) MIT OSDB (Science 2021): {OSDB_PORTAL_URL} 或 Materials Data Facility DOI {OSDB_MDF_DOI}"
+            f"未能自动下载正版 MIT OSDB 数据集 ({exc})。\n"
+            f"官方下载入口（Materials Data Facility, DOI: {OSDB_MDF_DOI}）：\n"
+            f"  - 直链地址: {OSDB_MDF_JSON_URL}\n"
+            f"  - 门户页面: {OSDB_PORTAL_URL}\n"
+            f"下载 osdb.json 后放置于云盘 {osdb_json} 即可。"
         ) from exc
 
 

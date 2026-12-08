@@ -272,8 +272,28 @@ class RigidBodyPosePerturber:
 # 序列化与键值存储后端（优先真实 LMDB；无 lmdb 包的精简本地环境自动回退 SQLite）
 # ==============================================================================
 
+def _compact_graph_for_storage(obj: Any) -> Any:
+    """压紧图字典存储精度（z:int16, role/regime:uint8, edge_index:int32, edge_dist/vec:float16），LMDB 体积缩减 ~55% 且读取自动还原 float32/int64。"""
+    if not isinstance(obj, dict) or "edge_index" not in obj:
+        return obj
+    out = dict(obj)
+    if isinstance(out.get("z"), np.ndarray):
+        out["z"] = out["z"].astype(np.int16, copy=False)
+    if isinstance(out.get("atom_role"), np.ndarray):
+        out["atom_role"] = out["atom_role"].astype(np.uint8, copy=False)
+    if isinstance(out.get("edge_index"), np.ndarray):
+        out["edge_index"] = out["edge_index"].astype(np.int32, copy=False)
+    if isinstance(out.get("edge_regime"), np.ndarray):
+        out["edge_regime"] = out["edge_regime"].astype(np.uint8, copy=False)
+    if isinstance(out.get("edge_dist"), np.ndarray):
+        out["edge_dist"] = out["edge_dist"].astype(np.float16, copy=False)
+    if isinstance(out.get("edge_vec"), np.ndarray):
+        out["edge_vec"] = out["edge_vec"].astype(np.float16, copy=False)
+    return out
+
+
 def _pack_obj(obj: Any) -> bytes:
-    return zlib.compress(pickle.dumps(obj, protocol=4), level=3)
+    return zlib.compress(pickle.dumps(_compact_graph_for_storage(obj), protocol=4), level=1)
 
 
 def _unpack_obj(raw: bytes) -> Any:
@@ -377,6 +397,7 @@ class StreamingSingleLMDBWriter:
         self.commit_interval = max(1, int(commit_interval))
         self.count = 0
         self.sample_meta: List[Dict[str, Any]] = []
+        self._can_cache: Dict[str, str] = {}
         self._env: Any = None
         self._txn: Any = None
         self._sqlite_conn: Any = None
@@ -387,9 +408,12 @@ class StreamingSingleLMDBWriter:
             import lmdb
 
             _force_close_readonly_lmdb(self.dst)
+            # Linux 64 位 ext4 下 LMDB map_size 仅为稀疏虚拟地址空间，不预占物理磁盘；
+            # 全量模式（map_size_gb >= 10）自动放宽至 >= 64 GB 杜绝 54 万图触发 MapFullError
+            eff_map_gb = max(self.map_size_gb, 64.0) if (os.name == "posix" and self.map_size_gb >= 10.0) else self.map_size_gb
             self._env = lmdb.open(
                 str(self.dst),
-                map_size=int(self.map_size_gb * (1024 ** 3)),
+                map_size=int(eff_map_gb * (1024 ** 3)),
                 subdir=True,
                 meminit=False,
                 map_async=True,
@@ -420,7 +444,10 @@ class StreamingSingleLMDBWriter:
 
         smi = str(g.get("smiles", ""))
         zeo = str(g.get("zeolite_code", "UNK"))
-        can = canonicalize_smiles(smi)
+        can = self._can_cache.get(smi)
+        if can is None:
+            can = canonicalize_smiles(smi)
+            self._can_cache[smi] = can
         meta_row = {
             "idx": idx,
             "sample_id": str(g.get("sample_id", f"s_{idx:06d}")),

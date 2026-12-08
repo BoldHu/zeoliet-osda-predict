@@ -23,7 +23,7 @@ EV_TO_KJ_MOL = 96.48533212
 # 公开数据集中常见的多套列名同义词映射（兼容 OSDB、Zenodo 15657107 AllData.zip 与自定义表）
 FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
     "sample_id": ("sample_id", "crystal_id", "id", "uid", "complex_id", "index", "name"),
-    "zeolite_code": ("zeolite_code", "zeolite", "framework", "iza_code", "topology", "zeo"),
+    "zeolite_code": ("zeolite_code", "Zeolite", "zeolite", "framework", "iza_code", "topology", "zeo"),
     "smiles": ("smiles", "SMILES", "osda_smiles", "canonical_smiles", "ligand_smiles", "guest_smiles", "InChI_SMILES"),
     "binding_energy_osda": (
         "binding_energy_osda",
@@ -122,19 +122,48 @@ def _iter_raw_records(input_path: Path, exclude_smoke: bool = False) -> Iterable
                 if line:
                     yield json.loads(line)
     elif suffix == ".json":
+        # 自动识别逐行 JSONL（如正版 MIT OSDB 1.64 GB `osdb.json`）与单文档 JSON 数组/字典
         with input_path.open("r", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict):
-                    yield item
-        elif isinstance(data, dict):
-            # 兼容 {sample_id: {...}} 字典结构
-            for k, v in data.items():
-                if isinstance(v, dict):
-                    rec = dict(v)
-                    rec.setdefault("sample_id", str(k))
-                    yield rec
+            first_nonempty = ""
+            second_nonempty = ""
+            for ln in fh:
+                s = ln.strip()
+                if not s:
+                    continue
+                if not first_nonempty:
+                    first_nonempty = s
+                else:
+                    second_nonempty = s
+                    break
+
+        is_jsonl = False
+        if first_nonempty.startswith("{") and first_nonempty.endswith("}") and second_nonempty.startswith("{"):
+            try:
+                json.loads(first_nonempty)
+                is_jsonl = True
+            except Exception:
+                is_jsonl = False
+
+        if is_jsonl:
+            with input_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    s = ln.strip()
+                    if s:
+                        yield json.loads(s)
+        else:
+            with input_path.open("r", encoding="utf-8", errors="replace") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        yield item
+            elif isinstance(data, dict):
+                # 兼容 {sample_id: {...}} 字典结构
+                for k, v in data.items():
+                    if isinstance(v, dict):
+                        rec = dict(v)
+                        rec.setdefault("sample_id", str(k))
+                        yield rec
     elif suffix in {".csv", ".tsv"}:
         sep = "\t" if suffix == ".tsv" else ","
         yield from _read_csv_records_safe(input_path, sep=sep)
@@ -170,7 +199,7 @@ def convert_records(
 
     # 若提供了 CIF 目录，预索引文件名以便按 sample_id / crystal_id 关联
     cif_index: Dict[str, str] = {}
-    if cif_dir is not None and cif_dir.exists():
+    if cif_dir is not None and cif_dir.is_dir():
         for cp in cif_dir.rglob("*.cif"):
             if exclude_smoke and "offline_smoke_osdb" in cp.parts:
                 continue
@@ -232,21 +261,54 @@ def convert_records(
                 skipped += 1
                 continue
 
+            # 兼容正版 MIT OSDB `nxyz` ([N, 4] = [Z, x, y, z]) + `lattice` ([3, 3]) 格式
+            parsed_z = None
+            parsed_pos = None
+            parsed_cell = None
+            if "z" in raw and "pos" in raw and "cell" in raw:
+                parsed_z = raw["z"]
+                parsed_pos = raw["pos"]
+                parsed_cell = raw["cell"]
+            elif "nxyz" in raw and "lattice" in raw:
+                nxyz_raw = raw.get("nxyz")
+                lat_raw = raw.get("lattice")
+                if (
+                    isinstance(nxyz_raw, list)
+                    and len(nxyz_raw) >= 4
+                    and isinstance(lat_raw, list)
+                    and len(lat_raw) == 3
+                ):
+                    try:
+                        parsed_z = [int(round(float(a[0]))) for a in nxyz_raw]
+                        parsed_pos = [
+                            [round(float(a[1]), 5), round(float(a[2]), 5), round(float(a[3]), 5)]
+                            for a in nxyz_raw
+                        ]
+                        parsed_cell = [
+                            [round(float(v), 6) for v in row]
+                            for row in lat_raw
+                        ]
+                        if any(len(row) != 3 for row in parsed_cell):
+                            parsed_z = parsed_pos = parsed_cell = None
+                    except (TypeError, ValueError, IndexError):
+                        parsed_z = parsed_pos = parsed_cell = None
+
             cif_str = _pick_first(raw, FIELD_ALIASES["cif_str"])
             cif_path_val = _pick_first(raw, FIELD_ALIASES["cif_path"])
             resolved_cif_path = None
-            if cif_path_val is not None:
-                cand = Path(str(cif_path_val))
-                if cand.exists():
-                    resolved_cif_path = str(cand.resolve())
-                elif str(cif_path_val) in cif_index:
-                    resolved_cif_path = cif_index[str(cif_path_val)]
-                elif cand.name in cif_index:
-                    resolved_cif_path = cif_index[cand.name]
-            elif sid in cif_index:
-                resolved_cif_path = cif_index[sid]
+            if parsed_z is None:
+                if cif_path_val is not None:
+                    cand = Path(str(cif_path_val))
+                    if cand.exists():
+                        resolved_cif_path = str(cand.resolve())
+                    elif str(cif_path_val) in cif_index:
+                        resolved_cif_path = cif_index[str(cif_path_val)]
+                    elif cand.name in cif_index:
+                        resolved_cif_path = cif_index[cand.name]
+                elif sid in cif_index:
+                    resolved_cif_path = cif_index[sid]
 
-            if resolved_cif_path is None and cif_str is None and "z" not in raw:
+            if resolved_cif_path is None and cif_str is None and parsed_z is None:
                 skipped += 1
                 continue
 
@@ -263,10 +325,10 @@ def convert_records(
                 aligned["cif_path"] = resolved_cif_path
             if cif_str is not None:
                 aligned["cif_str"] = str(cif_str)
-            # 透传预解析坐标字典字段（若存在）
-            for arr_key in ("z", "pos", "cell"):
-                if arr_key in raw:
-                    aligned[arr_key] = raw[arr_key]
+            if parsed_z is not None and parsed_pos is not None and parsed_cell is not None:
+                aligned["z"] = parsed_z
+                aligned["pos"] = parsed_pos
+                aligned["cell"] = parsed_cell
 
             fout.write(json.dumps(aligned, ensure_ascii=False) + "\n")
             seen_sids.add(sid)
