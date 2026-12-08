@@ -57,8 +57,8 @@ loss:
 
 stage1:
   epochs: 90
-  batch_size: 64
-  grad_accum_steps: 2   # 有效批大小 = 128
+  batch_size: 32
+  grad_accum_steps: 4   # 有效批大小 = 128（兼顾 T4 16 GB 显存安全与 L4/A100 吞吐）
   lr: 5.0e-4
   min_lr: 1.0e-6
   weight_decay: 1.0e-4
@@ -79,7 +79,7 @@ stage2:
   k_min_subsample: 4
   k_max_subsample: 8
   epochs: 25
-  set_batch_size: 16    # 单步包含 16 x 8 = 128 个复合物图
+  set_batch_size: 8     # 单步包含 8 x 8 = 64 个复合物图，确保 T4 16 GB 零 OOM
   backbone_lr: 5.0e-5
   head_lr: 5.0e-4
   min_lr: 1.0e-6

@@ -286,6 +286,15 @@ def stage_lmdb_to_local_ssd(
 
     if src.is_dir():
         src_data = src / "data.mdb"
+        src_sqlite = src / "fallback_store.sqlite"
+        if not (
+            (src_data.exists() and src_data.stat().st_size > 0)
+            or (src_sqlite.exists() and src_sqlite.stat().st_size > 0)
+        ):
+            raise FileNotFoundError(
+                f"云盘 LMDB 目录为空或尚未完成同步（缺少 data.mdb）: {src}\n"
+                f"请确认 01 号笔记本 Cell 6 的 data.mdb 已完整上传至 Google Drive 后再运行。"
+            )
         dst_data = dst / "data.mdb"
         if (
             not force_copy
@@ -411,6 +420,11 @@ def atomic_copy_file(
         try:
             _copy_file_buffered(src, tmp_dst, buf_bytes)
             os.replace(tmp_dst, dst)
+            if hasattr(os, "sync") and str(dst).replace("\\", "/").startswith("/content/drive/"):
+                try:
+                    os.sync()
+                except OSError:
+                    pass
             return dst
         except (FileNotFoundError, PermissionError, OSError) as exc:
             last_exc = exc
