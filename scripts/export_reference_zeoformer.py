@@ -62,30 +62,67 @@ def _pick_first(row: Dict[str, Any], aliases: Tuple[str, ...]) -> Any:
     return None
 
 
+def _detect_text_encoding(file_path: Path) -> str:
+    """全文件快速检测可用文本编码（UTF-8-SIG -> UTF-8 -> GB18030 -> Latin-1），杜绝流式读取中途编码报错。"""
+    raw = file_path.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            raw.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "latin1"
+
+
+def _read_csv_records_safe(
+    input_path: Path, sep: str, chunksize: int = 20000
+) -> Iterable[Dict[str, Any]]:
+    """流式读取 CSV/TSV，自动兼容 UTF-8 / UTF-8-SIG / GB18030(GBK) / Latin-1 编码。
+
+    说明：Zenodo 15657107 `Expanded candidate OSDA database/osda.csv` 含中文全角冒号 GBK 字节 `0xa3 0xba`，
+    若仅按默认 UTF-8 读取会在解析表头时触发 `UnicodeDecodeError`。
+    """
+    enc = _detect_text_encoding(input_path)
+    for chunk in pd.read_csv(
+        input_path,
+        sep=sep,
+        encoding=enc,
+        chunksize=chunksize,
+        low_memory=False,
+    ):
+        for rec in chunk.to_dict(orient="records"):
+            yield rec
+
+
 def _iter_raw_records(input_path: Path, exclude_smoke: bool = False) -> Iterable[Dict[str, Any]]:
     """支持读取 CSV / TSV / Parquet / JSON / JSONL / Pickle 格式的原始数据集表。"""
     if input_path.is_dir():
         candidates = sorted(
             p for p in input_path.rglob("*")
             if p.is_file()
-            and p.suffix.lower() in {".jsonl", ".json", ".csv", ".parquet", ".pkl"}
+            and not p.name.startswith(".")
+            and "__MACOSX" not in p.parts
+            and p.suffix.lower() in {".jsonl", ".json", ".csv", ".tsv", ".parquet", ".pkl"}
             and (not exclude_smoke or "offline_smoke_osdb" not in p.parts)
         )
         if not candidates:
             raise FileNotFoundError(f"目录内未发现可解析的数据表文件: {input_path}")
         for fp in candidates:
-            yield from _iter_raw_records(fp, exclude_smoke=exclude_smoke)
+            try:
+                yield from _iter_raw_records(fp, exclude_smoke=exclude_smoke)
+            except Exception as exc:
+                print(f"[export_reference] 警告：跳过无法解析的辅助文件 {fp.name} ({type(exc).__name__}: {exc})")
         return
 
     suffix = input_path.suffix.lower()
     if suffix == ".jsonl":
-        with input_path.open("r", encoding="utf-8") as fh:
+        with input_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if line:
                     yield json.loads(line)
     elif suffix == ".json":
-        with input_path.open("r", encoding="utf-8") as fh:
+        with input_path.open("r", encoding="utf-8", errors="replace") as fh:
             data = json.load(fh)
         if isinstance(data, list):
             for item in data:
@@ -100,9 +137,7 @@ def _iter_raw_records(input_path: Path, exclude_smoke: bool = False) -> Iterable
                     yield rec
     elif suffix in {".csv", ".tsv"}:
         sep = "\t" if suffix == ".tsv" else ","
-        df = pd.read_csv(input_path, sep=sep)
-        for rec in df.to_dict(orient="records"):
-            yield rec
+        yield from _read_csv_records_safe(input_path, sep=sep)
     elif suffix == ".parquet":
         df = pd.read_parquet(input_path)
         for rec in df.to_dict(orient="records"):
