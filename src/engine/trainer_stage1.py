@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -46,6 +47,13 @@ def resolve_device_and_amp(
     )
     if dev.type != "cuda" or not amp:
         return dev, False, torch.float32, False
+
+    # Ada Lovelace (L4) / Ampere (A100) 开启 TF32 加速 float32 矩阵与归约运算
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    except Exception:
+        pass
 
     # 仅在硬件原生支持 BF16 Tensor Core（Ampere sm_80 / Ada L4 sm_89 及以上）时启用 bfloat16；
     # Turing T4 (sm_75) 自动走原生 FP16 Tensor Core + GradScaler，避免 PyTorch 2.x 软件模拟 BF16 降速。
@@ -548,7 +556,7 @@ class Stage1Trainer:
         )
         return True
 
-    def _train_one_epoch(self, train_loader: DataLoader) -> Dict[str, float]:
+    def _train_one_epoch(self, train_loader: DataLoader, epoch_idx: int = 0) -> Dict[str, float]:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -558,6 +566,8 @@ class Stage1Trainer:
         sum_rank = 0.0
         n_samples = 0
         num_batches = len(train_loader)
+        log_interval = max(100, min(500, num_batches // 5)) if num_batches >= 250 else 0
+        t_ep = time.perf_counter()
 
         for step_idx, batch in enumerate(train_loader, start=1):
             batch = batch.to(self.device, non_blocking=(self.device.type == "cuda"))
@@ -594,6 +604,22 @@ class Stage1Trainer:
             sum_si += float(loss_dict["loss_si"].item()) * bsz
             sum_rank += float(loss_dict["loss_rank"].item()) * bsz
             n_samples += bsz
+
+            if log_interval > 0 and (step_idx % log_interval == 0):
+                dt = max(time.perf_counter() - t_ep, 1e-3)
+                bps = step_idx / dt
+                eta_min = (num_batches - step_idx) / max(bps, 1e-6) / 60.0
+                self.logger.info(
+                    "  [Epoch %03d 进度] %d/%d (%.1f%%) | avg_loss=%.4f | %.2f batch/s | 已用 %.1f min | 本轮剩余 ~%.1f min",
+                    epoch_idx,
+                    step_idx,
+                    num_batches,
+                    100.0 * step_idx / max(num_batches, 1),
+                    sum_loss / max(float(n_samples), 1.0),
+                    bps,
+                    dt / 60.0,
+                    eta_min,
+                )
 
         denom = max(float(n_samples), 1.0)
         return {
@@ -632,7 +658,7 @@ class Stage1Trainer:
         for epoch in range(self.start_epoch, end_epoch + 1):
             with WallClockTimer() as timer:
                 current_lr = float(self.optimizer.param_groups[0]["lr"])
-                train_stats = self._train_one_epoch(train_loader)
+                train_stats = self._train_one_epoch(train_loader, epoch_idx=epoch)
                 self.scheduler.step()
                 val_metrics = evaluate_single_conformer(
                     self.model,

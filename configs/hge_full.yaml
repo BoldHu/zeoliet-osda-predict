@@ -48,7 +48,8 @@ model:
   pool_mode: "boltzmann_gate"
   beta_init: 0.15
   beta_min: 0.01
-  grad_checkpointing: true   # 4 层注意力激活重计算，峰值显存立降 ~4x（梯度数学等价），保障 T4 16 GB 零 OOM
+  grad_checkpointing: false         # L4 (24 GB) 常规批关闭重计算以全速 BF16 训练
+  auto_checkpoint_edges: 850000     # 仅当偶发大单胞批总边数 > 85 万时自动对该批开启重计算，兼顾全速与零 OOM
 
 loss:
   huber_delta: 5.0
@@ -58,8 +59,8 @@ loss:
 
 stage1:
   epochs: 90
-  batch_size: 16
-  grad_accum_steps: 8   # 有效批大小 = 128（配合 grad_checkpointing 将 T4 16 GB 峰值显存压至 ~3-4 GB）
+  batch_size: 32
+  grad_accum_steps: 4   # 有效批大小 = 128（L4 24 GB 原生 BF16 + 自动大边批防爆最优配比）
   lr: 5.0e-4
   min_lr: 1.0e-6
   weight_decay: 1.0e-4
@@ -69,7 +70,7 @@ stage1:
   patience: 15
   amp: true
   amp_dtype: "bf16"
-  num_workers: 2
+  num_workers: 4
   compile_model: false   # 动态变长周期图节点/边数每批不同，关闭 reduce-overhead CUDA Graph 以防重编译崩溃
   compile_mode: "default"
   save_every_epoch: true
@@ -80,8 +81,8 @@ stage2:
   k_min_subsample: 4
   k_max_subsample: 8
   epochs: 25
-  set_batch_size: 4     # 单步包含 4 x 8 = 32 个复合物图，配合 grad_accum_steps=4 保持等效 16 组且 T4 零 OOM
-  grad_accum_steps: 4
+  set_batch_size: 8     # 单步包含 8 x 8 = 64 个复合物图，配合 grad_accum_steps=2 保持等效 16 组（L4 24 GB 最优）
+  grad_accum_steps: 2
   backbone_lr: 5.0e-5
   head_lr: 5.0e-4
   min_lr: 1.0e-6

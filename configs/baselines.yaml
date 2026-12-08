@@ -10,8 +10,8 @@ common:
   epochs_smoke: 12
   epochs_full: 60
   patience: 12
-  batch_size: 16
-  grad_accum_steps: 8
+  batch_size: 32
+  grad_accum_steps: 4
   max_grad_norm: 1.0
   amp: true
   amp_dtype: "auto"

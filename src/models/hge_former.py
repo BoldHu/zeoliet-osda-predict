@@ -117,6 +117,7 @@ class HGEFormer(nn.Module):
         beta_init: float = 0.15,
         beta_min: float = 0.01,
         grad_checkpointing: bool = False,
+        auto_checkpoint_edges: int = 0,
     ) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
@@ -128,6 +129,7 @@ class HGEFormer(nn.Module):
         self.use_guest_readout = bool(use_guest_readout)
         self.use_clash_gate = bool(use_clash_gate)
         self.grad_checkpointing = bool(grad_checkpointing)
+        self.auto_checkpoint_edges = int(auto_checkpoint_edges)
 
         self.node_embedding = AtomRoleChemEmbedding(
             hidden_dim=self.hidden_dim,
@@ -219,6 +221,7 @@ class HGEFormer(nn.Module):
             beta_init=float(m.get("beta_init", 0.15)),
             beta_min=float(m.get("beta_min", 0.01)),
             grad_checkpointing=bool(m.get("grad_checkpointing", False)),
+            auto_checkpoint_edges=int(m.get("auto_checkpoint_edges", 0)),
         )
 
     @classmethod
@@ -261,9 +264,11 @@ class HGEFormer(nn.Module):
         h = self.node_embedding(batch.z, batch.atom_role, batch.chem_feat)
         edge_feat, edge_envelope = self.radial_basis(batch.edge_dist, batch.edge_regime)
 
-        last_alpha = torch.zeros((batch.edge_dist.shape[0],), dtype=h.dtype, device=device)
+        num_edges = int(batch.edge_dist.shape[0])
+        last_alpha = torch.zeros((num_edges,), dtype=h.dtype, device=device)
+        auto_ckpt = (self.auto_checkpoint_edges > 0) and (num_edges > self.auto_checkpoint_edges)
         use_ckpt = (
-            self.grad_checkpointing
+            (self.grad_checkpointing or auto_ckpt)
             and self.training
             and torch.is_grad_enabled()
             and h.requires_grad
