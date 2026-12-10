@@ -6,13 +6,23 @@
 experiment:
   name: "ablation_model_A_to_F"
   seed: 42
-  splits: ["random", "osda_scaffold"]
+  splits: ["osda_scaffold"]
   epochs_smoke: 12
   epochs_full: 35
-  stage2_epochs_smoke: 8
-  stage2_epochs_full: 15
+  stage2_epochs_smoke: 6
+  stage2_epochs_full: 6
   k_poses_smoke: 5
   k_poses_full: 8
+  # 方案 1：在 osda_scaffold 跨骨架 OOD 划分上采用固定分层代表性子集（22k 训练 + 3k 验证）控制变量消融，
+  # 并在全量 osda_scaffold 测试集（弛豫单构象）及 2,000 对未弛豫对接多构象测试集上双口径公平评估
+  max_train_samples_full: 22000
+  max_val_samples_full: 3000
+  stage2_max_train_pairs_full: 10000
+  stage2_max_val_pairs_full: 2000
+  noisy_eval_pairs_full: 2000
+  noisy_eval_pairs_smoke: 200
+  noisy_eval_seeds: [101, 202, 303]
+  num_workers: 4
   batch_size: 32
   grad_accum_steps: 4
   lr: 8.0e-4

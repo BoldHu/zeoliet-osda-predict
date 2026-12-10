@@ -15,6 +15,7 @@ from .trainer_stage2 import (
     Stage2EnsembleTrainer,
     compute_ensemble_diagnostics,
     evaluate_multi_conformer,
+    evaluate_multi_conformer_all_pools,
     subsample_collated_set_batch,
 )
 
@@ -32,5 +33,6 @@ __all__ = [
     "subsample_collated_set_batch",
     "compute_ensemble_diagnostics",
     "evaluate_multi_conformer",
+    "evaluate_multi_conformer_all_pools",
     "Stage2EnsembleTrainer",
 ]

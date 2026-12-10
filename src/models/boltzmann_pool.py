@@ -126,8 +126,16 @@ class BoltzmannPool(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(self.hidden_dim // 2, 1),
         )
-        # 偏置初始化略偏负使初始 s_k 接近 0，避免训练初期过度抑制有效构象
+        # 偏置初始化略偏负使正常构象初始 s_k 接近 0，避免训练初期过度抑制有效构象
         nn.init.constant_(self.clash_mlp[-1].bias, -2.0)
+
+        # 物理短程排斥先验门控（对 d_min < d_clash 施加平滑非正惩罚，刚度系数可端到端学习）
+        # s_phys(d_min) = -Softplus(raw_clash_stiffness) * Softplus((d_clash - d_min) / clash_tau) <= 0
+        self.clash_d_thresh = 1.85
+        self.clash_tau = 0.12
+        self.raw_clash_stiffness = nn.Parameter(
+            torch.tensor(_inverse_softplus(3.0), dtype=torch.float32)
+        )
 
         # DeepSets 集合注意力模式专用打分头（供实验 3 对照）
         self.attn_score_mlp = nn.Sequential(
@@ -182,11 +190,14 @@ class BoltzmannPool(nn.Module):
         e_clean = e_pad.double().masked_fill(~valid_mask, 0.0)
         beta_val = self.beta.double()
 
-        # 计算位阻置信门控对数偏置 s_k = -Softplus(MLP_clash([h_k || xi_k])) <= 0
+        # 计算位阻置信门控对数偏置 s_k = -Softplus(MLP_clash([h_k || xi_k])) - k_phys * Softplus((d_c - d_min)/tau) <= 0
         if self.use_clash_gate and self.pool_mode in ("boltzmann_gate", "free_energy_lse"):
             gate_in = torch.cat([h_pad, xi_pad], dim=-1)
             raw_penalty = self.clash_mlp(gate_in).squeeze(-1).double()
-            clash_score = (-F.softplus(raw_penalty)).masked_fill(~valid_mask, 0.0)
+            d_min_hg = xi_pad[..., 0].double()
+            stiffness = F.softplus(self.raw_clash_stiffness).double()
+            phys_pen = stiffness * F.softplus((self.clash_d_thresh - d_min_hg) / self.clash_tau)
+            clash_score = (-(F.softplus(raw_penalty) + phys_pen)).masked_fill(~valid_mask, 0.0)
         else:
             clash_score = torch.zeros_like(e_clean)
 

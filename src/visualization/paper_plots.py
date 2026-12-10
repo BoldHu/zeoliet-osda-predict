@@ -351,6 +351,8 @@ def plot_fig3_ablation_and_manifold(
     output_dir: PathLike,
     formats: Sequence[str] = ("png", "pdf", "svg", "tiff"),
     dpi: int = 600,
+    label_primary: str = "Random 划分",
+    label_secondary: str = "OSDA 骨架 OOD",
 ) -> Dict[str, str]:
     """绘制图 3：(a) Model A->F 消融阶梯下降曲线；(b) 全晶胞池化流形；(c) 客体跨界读出流形。"""
     setup_journal_style()
@@ -364,8 +366,8 @@ def plot_fig3_ablation_and_manifold(
     mae_rand = ablation_df["random_mae"].to_numpy(dtype=np.float64)
     mae_ood = ablation_df["ood_mae"].to_numpy(dtype=np.float64)
 
-    ax_a.plot(x, mae_rand, "-o", color=PALETTE["deep_blue"], linewidth=1.4, markersize=4.8, label="Random 划分")
-    ax_a.plot(x, mae_ood, "-s", color=PALETTE["coral_red"], linewidth=1.4, markersize=4.8, label="OSDA 骨架 OOD")
+    ax_a.plot(x, mae_rand, "-o", color=PALETTE["deep_blue"], linewidth=1.4, markersize=4.8, label=label_primary)
+    ax_a.plot(x, mae_ood, "-s", color=PALETTE["coral_red"], linewidth=1.4, markersize=4.8, label=label_secondary)
 
     # 标注相对 Model A 的累计误差降幅
     base_ood = max(float(mae_ood[0]), 1e-6)
@@ -385,7 +387,7 @@ def plot_fig3_ablation_and_manifold(
     ax_a.set_xticks(x)
     ax_a.set_xticklabels(labels, fontsize=7.6)
     ax_a.set_ylabel(r"测试集 MAE / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
-    ax_a.set_ylim(0.0, float(np.max(mae_ood)) * 1.24)
+    ax_a.set_ylim(0.0, max(float(np.max(mae_ood)), float(np.max(mae_rand))) * 1.24)
     ax_a.grid(True, alpha=0.45)
     ax_a.legend(loc="upper right", fontsize=7.0)
     _add_panel_tag(ax_a, "(a)", x=-0.16, y=1.03)

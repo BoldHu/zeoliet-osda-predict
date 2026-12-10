@@ -655,6 +655,14 @@ class Stage1Trainer:
         )
 
         last_val_metrics: Dict[str, Any] = {}
+        if resumed and self.patience > 0 and self.epochs_no_improve >= self.patience:
+            self.logger.info(
+                "恢复断点已达早停条件 (epochs_no_improve=%d >= patience=%d)，直接跳过剩余训练。",
+                self.epochs_no_improve,
+                self.patience,
+            )
+            end_epoch = self.start_epoch - 1
+
         for epoch in range(self.start_epoch, end_epoch + 1):
             with WallClockTimer() as timer:
                 current_lr = float(self.optimizer.param_groups[0]["lr"])

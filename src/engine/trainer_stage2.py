@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -268,6 +269,87 @@ def evaluate_multi_conformer(
     return metrics
 
 
+@torch.no_grad()
+def evaluate_multi_conformer_all_pools(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    pool_modes: Sequence[str] = ("mean", "min", "attention", "boltzmann_gate", "free_energy_lse"),
+    amp_enabled: bool = False,
+    amp_torch_dtype: torch.dtype = torch.float32,
+    top_ns: Sequence[int] = (10, 50),
+) -> Dict[str, Dict[str, Any]]:
+    """单次骨干前向编码后并行评估全部多构象池化算子（5x 加速且数值精确等价）。"""
+    model.eval()
+    raw_model = _unwrap_model(model)
+    pool = getattr(raw_model, "boltzmann_pool", None)
+    orig_mode = pool.pool_mode if pool is not None else None
+
+    yt_osda_all: List[np.ndarray] = []
+    yt_si_all: List[np.ndarray] = []
+    yp_osda_by_mode: Dict[str, List[np.ndarray]] = {str(pm): [] for pm in pool_modes}
+    yp_si_by_mode: Dict[str, List[np.ndarray]] = {str(pm): [] for pm in pool_modes}
+
+    try:
+        for batch in loader:
+            batch = batch.to(device, non_blocking=(device.type == "cuda"))
+            with _autocast_ctx(device, amp_enabled, amp_torch_dtype):
+                single_out = raw_model.encode_single_conformer(batch, return_atom_contributions=False)
+
+            pose_e = single_out["y_osda"]
+            pose_h = single_out["h_guest_pool"]
+            set_batch_idx = batch.set_batch_idx.long()
+            set_n_osda = batch.set_n_osda.view(-1).to(pose_e.dtype).clamp_min(1.0)
+            set_n_si = batch.set_n_si.view(-1).to(pose_e.dtype).clamp_min(1.0)
+            ratio_si = set_n_osda / set_n_si
+
+            yt_osda_all.append(batch.set_y_osda.detach().cpu().float().numpy())
+            yt_si_all.append(batch.set_y_si.detach().cpu().float().numpy())
+
+            for pm in pool_modes:
+                pm_s = str(pm)
+                if pool is not None:
+                    pool.pool_mode = pm_s
+                    p_out = pool(
+                        pose_energies=pose_e,
+                        pose_repr=pose_h,
+                        xi_clash=batch.xi_clash,
+                        set_batch_idx=set_batch_idx,
+                    )
+                    e_eff_osda = p_out["e_eff"]
+                else:
+                    # 无池化器时回退按每组首构象
+                    num_sets = int(set_batch_idx.max().item()) + 1
+                    first_idx = torch.zeros((num_sets,), dtype=torch.long, device=device)
+                    for s in range(num_sets):
+                        first_idx[s] = torch.nonzero(set_batch_idx == s, as_tuple=False)[0, 0]
+                    e_eff_osda = pose_e[first_idx]
+                e_eff_si = ratio_si * e_eff_osda
+                yp_osda_by_mode[pm_s].append(e_eff_osda.detach().cpu().float().numpy())
+                yp_si_by_mode[pm_s].append(e_eff_si.detach().cpu().float().numpy())
+    finally:
+        if pool is not None and orig_mode is not None:
+            pool.pool_mode = orig_mode
+
+    if not yt_osda_all:
+        raise ValueError("evaluate_multi_conformer_all_pools 收到空 DataLoader。")
+
+    yt_osda = np.concatenate(yt_osda_all)
+    yt_si = np.concatenate(yt_si_all)
+    out_by_mode: Dict[str, Dict[str, Any]] = {}
+    for pm in pool_modes:
+        pm_s = str(pm)
+        out_by_mode[pm_s] = compute_dual_unit_metrics(
+            y_true_osda=yt_osda,
+            y_pred_osda=np.concatenate(yp_osda_by_mode[pm_s]),
+            y_true_si=yt_si,
+            y_pred_si=np.concatenate(yp_si_by_mode[pm_s]),
+            top_ns=top_ns,
+            lower_is_better=True,
+        )
+    return out_by_mode
+
+
 class Stage2EnsembleTrainer:
     """Stage 2 多构象玻尔兹曼系综微调训练器（差分学习率 + 动态子采样 + beta 演化监控）。"""
 
@@ -369,7 +451,9 @@ class Stage2EnsembleTrainer:
         except TypeError:
             ckpt = torch.load(ckpt_p, map_location=self.device)
         state_dict = ckpt.get("model_state_dict", ckpt)
-        incompatible = _unwrap_model(self.model).load_state_dict(state_dict, strict=False)
+        # 剔除 Stage 1 未使用过的 boltzmann_pool.* 随机初始化权重，确保 Stage 2 保留全新物理门控初值
+        filtered_sd = {k: v for k, v in state_dict.items() if not str(k).startswith("boltzmann_pool.")}
+        incompatible = _unwrap_model(self.model).load_state_dict(filtered_sd, strict=False)
         self.logger.info(
             "已加载 Stage 1 骨干权重: %s | 缺失键=%d (预期仅含新增池化参数) | 多余键=%d",
             ckpt_p.name,
@@ -436,7 +520,7 @@ class Stage2EnsembleTrainer:
             return float(pool.beta.detach().item())
         return 0.0
 
-    def _train_one_epoch(self, train_loader: DataLoader) -> Dict[str, float]:
+    def _train_one_epoch(self, train_loader: DataLoader, epoch_idx: int = 0) -> Dict[str, float]:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -446,6 +530,8 @@ class Stage2EnsembleTrainer:
         supp_rates: List[float] = []
         eff_ks: List[float] = []
         num_batches = len(train_loader)
+        log_interval = max(1, min(250, num_batches // 5)) if num_batches >= 200 else 0
+        t_ep0 = time.perf_counter()
 
         for step_idx, batch in enumerate(train_loader, start=1):
             if self.enable_batch_subsample and self.k_min_subsample < self.k_max_subsample:
@@ -493,6 +579,22 @@ class Stage2EnsembleTrainer:
             sum_loss += float(loss_dict["loss"].item()) * bsz
             n_sets += bsz
 
+            if log_interval > 0 and (step_idx % log_interval == 0):
+                dt = max(time.perf_counter() - t_ep0, 1e-6)
+                bps = step_idx / dt
+                eta_min = (num_batches - step_idx) / max(bps, 1e-6) / 60.0
+                self.logger.info(
+                    "  [Stage2 Epoch %02d 进度] %d/%d (%.1f%%) | avg_loss=%.4f | %.2f batch/s | 已用 %.1f min | 本轮剩余 ~%.1f min",
+                    epoch_idx,
+                    step_idx,
+                    num_batches,
+                    100.0 * step_idx / max(num_batches, 1),
+                    sum_loss / max(float(n_sets), 1.0),
+                    bps,
+                    dt / 60.0,
+                    eta_min,
+                )
+
         return {
             "train_loss": sum_loss / max(float(n_sets), 1.0),
             "train_clash_mean_score": float(np.mean(clash_scores)) if clash_scores else 0.0,
@@ -527,10 +629,18 @@ class Stage2EnsembleTrainer:
         )
 
         last_val_metrics: Dict[str, Any] = {}
+        if resumed and self.patience > 0 and self.epochs_no_improve >= self.patience:
+            self.logger.info(
+                "恢复断点已达早停条件 (epochs_no_improve=%d >= patience=%d)，直接跳过剩余训练。",
+                self.epochs_no_improve,
+                self.patience,
+            )
+            end_epoch = self.start_epoch - 1
+
         for epoch in range(self.start_epoch, end_epoch + 1):
             with WallClockTimer() as timer:
                 lrs = [float(pg["lr"]) for pg in self.optimizer.param_groups]
-                train_stats = self._train_one_epoch(train_loader)
+                train_stats = self._train_one_epoch(train_loader, epoch_idx=epoch)
                 self.scheduler.step()
                 val_metrics = evaluate_multi_conformer(
                     self.model,

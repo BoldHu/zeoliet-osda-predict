@@ -1079,7 +1079,7 @@ class MultiConformerSetLMDBDataset(Dataset):
         perturber: Optional[RigidBodyPosePerturber] = None,
         keep_clean_anchor: bool = True,
         deterministic_seed: Optional[int] = None,
-        prefer_pyg: bool = True,
+        prefer_pyg: bool = False,
         always_perturb_non_anchor: bool = False,
     ) -> None:
         self.reader = _KVReader(lmdb_path)
@@ -1196,6 +1196,75 @@ class MultiConformerSetLMDBDataset(Dataset):
 
     def close(self) -> None:
         self.reader.close()
+
+
+def stratified_subsample_indices(
+    lmdb_path: PathLike,
+    indices: Sequence[int],
+    max_n: Optional[int],
+    seed: int = 42,
+    stratify_key: str = "zeolite_code",
+) -> List[int]:
+    """按分子筛拓扑分层确定性抽样固定规模代表性子集（保持拓扑分布均衡且完全可复现）。"""
+    idx_list = [int(i) for i in indices]
+    if max_n is None or int(max_n) <= 0 or len(idx_list) <= int(max_n):
+        return sorted(idx_list)
+
+    target_n = int(max_n)
+    reader = _KVReader(lmdb_path)
+    try:
+        meta = reader.get("__meta__")
+    finally:
+        reader.close()
+
+    sample_meta = meta.get("sample_meta", [])
+    idx_to_group: Dict[int, str] = {}
+    for m in sample_meta:
+        idx_to_group[int(m["idx"])] = str(m.get(stratify_key, "UNK"))
+
+    groups: Dict[str, List[int]] = defaultdict(list)
+    for idx in idx_list:
+        groups[idx_to_group.get(idx, "UNK")].append(idx)
+
+    rng = np.random.default_rng(int(seed))
+    total = len(idx_list)
+    selected: List[int] = []
+    remainders: List[Tuple[float, str, List[int]]] = []
+
+    for g_name in sorted(groups.keys()):
+        members = list(groups[g_name])
+        rng.shuffle(members)
+        exact_quota = target_n * len(members) / float(total)
+        take = min(len(members), int(math.floor(exact_quota)))
+        if take > 0:
+            selected.extend(members[:take])
+        leftover = members[take:]
+        if leftover:
+            remainders.append((exact_quota - take, g_name, leftover))
+
+    # 按小数配额降序补足剩余名额，确保总数精确等于 target_n
+    remainders.sort(key=lambda x: (-x[0], x[1]))
+    need = target_n - len(selected)
+    if need > 0:
+        # 优先每组再补 1 个，再按轮次补齐
+        pool_left = [item[2] for item in remainders]
+        cursor = 0
+        while need > 0 and pool_left:
+            next_pool = []
+            for arr in pool_left:
+                if need <= 0:
+                    break
+                if arr:
+                    selected.append(arr.pop(0))
+                    need -= 1
+                if arr:
+                    next_pool.append(arr)
+            pool_left = next_pool
+            cursor += 1
+            if cursor > target_n + 10:
+                break
+
+    return sorted(selected[:target_n])
 
 
 # ==============================================================================
