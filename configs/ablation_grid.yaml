@@ -8,17 +8,17 @@ experiment:
   seed: 42
   splits: ["osda_scaffold"]
   epochs_smoke: 12
-  epochs_full: 35
+  epochs_full: 28
   stage2_epochs_smoke: 6
-  stage2_epochs_full: 6
+  stage2_epochs_full: 5
   k_poses_smoke: 5
   k_poses_full: 8
   # 方案 1：在 osda_scaffold 跨骨架 OOD 划分上采用固定分层代表性子集（22k 训练 + 3k 验证）控制变量消融，
   # 并在全量 osda_scaffold 测试集（弛豫单构象）及 2,000 对未弛豫对接多构象测试集上双口径公平评估
   max_train_samples_full: 22000
   max_val_samples_full: 3000
-  stage2_max_train_pairs_full: 10000
-  stage2_max_val_pairs_full: 2000
+  stage2_max_train_pairs_full: 8000
+  stage2_max_val_pairs_full: 1500
   noisy_eval_pairs_full: 2000
   noisy_eval_pairs_smoke: 200
   noisy_eval_seeds: [101, 202, 303]
@@ -29,7 +29,7 @@ experiment:
   min_lr: 1.0e-6
   weight_decay: 1.0e-4
   warmup_epochs: 2
-  patience: 7
+  patience: 5
   amp: true
 
 # 公共几何与网络宽度超参（保证 Model A ~ Model F 与主模型 hge_full.yaml 100% 同规格公平可比）

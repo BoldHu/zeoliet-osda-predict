@@ -8,8 +8,10 @@ common:
   splits: ["random", "osda_scaffold", "zeolite_topology"]
   external_test: "zenodo_15657107_moler"
   epochs_smoke: 12
-  epochs_full: 35
-  patience: 7
+  epochs_full: 20
+  patience: 4
+  warmup_epochs: 2
+  num_workers: 4
   batch_size: 32
   grad_accum_steps: 4
   max_grad_norm: 1.0
@@ -82,9 +84,9 @@ models:
       num_blocks: 3
       num_spherical: 5
       num_radial: 6
-      cutoff: 6.0
-      max_num_neighbors: 24
-      lr: 5.0e-4
+      cutoff: 5.5
+      max_num_neighbors: 10
+      lr: 6.0e-4
       weight_decay: 1.0e-5
 
   alignn:
@@ -93,14 +95,14 @@ models:
     display_name: "ALIGNN"
     display_name_zh: "ALIGNN"
     params:
-      hidden_dim: 128
+      hidden_dim: 96
       edge_dim: 64
       triplet_dim: 32
-      num_alignn_layers: 3
+      num_alignn_layers: 2
       num_gcn_layers: 2
-      cutoff: 6.0
-      max_num_neighbors: 16
-      lr: 6.0e-4
+      cutoff: 5.5
+      max_num_neighbors: 10
+      lr: 8.0e-4
       weight_decay: 1.0e-4
 
   matformer:
@@ -110,12 +112,12 @@ models:
     display_name_zh: "Matformer"
     params:
       hidden_dim: 192
-      num_layers: 4
+      num_layers: 3
       num_heads: 4
       num_rbf: 64
       cutoff: 8.0
       dropout: 0.05
-      lr: 5.0e-4
+      lr: 6.0e-4
       weight_decay: 1.0e-4
 
   periodic_gt:
@@ -124,12 +126,12 @@ models:
     display_name: "Periodic-GT"
     display_name_zh: "Periodic-GT（通用周期图变换器）"
     params:
-      hidden_dim: 256
-      num_layers: 4
-      num_heads: 8
+      hidden_dim: 192
+      num_layers: 3
+      num_heads: 6
       cutoff: 8.0
       edge_encoding: "inv_dist"
       readout: "global_mean"
       dropout: 0.05
-      lr: 5.0e-4
+      lr: 6.0e-4
       weight_decay: 1.0e-4
