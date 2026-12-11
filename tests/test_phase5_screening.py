@@ -132,6 +132,18 @@ def test_gulp_gin_and_got_parser() -> None:
     gin_gas = generate_dreiding_gin(z_ext, pos_ext, None)
     assert "C2   core C_R" in gin_gas and "H1   core H_" in gin_gas and "species" in gin_gas
 
+    # 验证固定纯硅骨架 + 弛豫客体 + nobond 隔离 + fix_molecule + rtol 格式
+    rigid_mask = np.array([True] * len(z_host) + [False] * len(z_guest_true), dtype=bool)
+    gin_rigid = generate_dreiding_gin(
+        z_comb, pos_comb, cell_hex, rigid_host_mask=rigid_mask, switch_to_lbfgs_cycle=20
+    )
+    assert "nobond Si1 C2" in gin_rigid and "nobond O1 H1" in gin_rigid
+    assert "0 0 0 0 0 0" in gin_rigid and "0.0 1.0 0.0 0 0 0" in gin_rigid and "0.0 1.0 0.0 1 1 1" in gin_rigid
+    assert "fix_molecule" in gin_rigid and "rtol 1.20" in gin_rigid and "switch_minimiser lbfgs cycle 20" in gin_rigid
+    # 确保未出现 conp/conv 覆盖逐原子 0 0 0 标志
+    first_line = gin_rigid.splitlines()[0]
+    assert "conp" not in first_line and "conv" not in first_line
+
     got_ev = """
       GENERAL UTILITY LATTICE PROGRAM (GULP 6.2)
       **** Optimisation achieved ****
@@ -140,11 +152,22 @@ def test_gulp_gin_and_got_parser() -> None:
     e_kj, conv, msg = parse_gulp_got_energy(got_ev)
     assert conv is True and e_kj is not None and math.isclose(e_kj, -12.5 * EV_TO_KJ_MOL, rel_tol=1e-9)
 
+    # 严格测试 GULP single-point 输出的 `kJ/(mole unit cells)` 严禁被二次乘以 96.485
+    got_single_kj = """
+      Components of energy :
+      Total lattice energy       =         123.89500000 eV
+      Total lattice energy       =           11954.0700 kJ/(mole unit cells)
+    """
+    e_sp, conv_sp, _ = parse_gulp_got_energy(got_single_kj)
+    assert conv_sp is True and e_sp is not None and math.isclose(e_sp, 11954.07, rel_tol=1e-6), (
+        f"kJ/(mole unit cells) 单位解析错误（疑似重复换算）: {e_sp}"
+    )
+
     got_err = "ERROR : Atom overlap too close!"
     e_err, conv_err, err_msg = parse_gulp_got_energy(got_err)
     assert e_err is None and not conv_err and "ERROR" in err_msg
 
-    print("[PASS] GULP 6.2 Dreiding species 映射、六方跨界 MST 展开与 .got 解析器校验通过")
+    print("[PASS] GULP 6.2 Dreiding species/nobond/rigid-host 协议、六方 MST 展开与 kJ/(mole unit cells) 解析通过")
 
 
 def _write_demo_zeolite_cifs(out_dir: Path) -> dict:
@@ -189,7 +212,7 @@ for ln in lines:
         in_frac = False
         in_species = True
         continue
-    if low.startswith("library") or low.startswith("output"):
+    if low.startswith("library") or low.startswith("output") or low.startswith("nobond") or low.startswith("rtol"):
         in_frac = False
         in_species = False
         continue

@@ -41,12 +41,13 @@ from src.data.mic_graph_builder import (
 )
 
 EV_TO_KJ_MOL = 96.48533212
-GIN_SCHEMA_VERSION = "dreiding_v2_lbfgs"
+GIN_SCHEMA_VERSION = "dreiding_v3_rigid_host"
 
 # GULP 6.2 官方规范（参见 Examples/example50.gin 与 Manual Species/libraries 节）：
 # 1. frac/cartesian 坐标块中必须使用不含下划线的干净原子标签（如 Si1/O1/C1/C2/N1/H1）；
 # 2. 在 library dreiding 前显式输出 `species` 映射块（如 `C1 core C_3`、`O1 core O_3`），
-#    否则含下划线的 Dreiding 类型（C_3/N_3/O_3/H_ 等）会被 GULP 6.2 忽略导致势能归零！
+#    否则含下划线的 Dreiding 类型（C_3/N_3/O_3/H_ 等）会被 GULP 6.2 忽略导致势能归零；
+# 3. 骨架桥氧 (O1) 与客体氧 (O5) 分标签但同映射 O_3，配合 `nobond` 精确隔离主客体虚假共价键。
 DREIDING_LABEL_TO_LIB: Dict[str, str] = {
     "H1": "H_",
     "B1": "B_3",
@@ -63,6 +64,7 @@ DREIDING_LABEL_TO_LIB: Dict[str, str] = {
     "O2": "O_2",
     "O3": "O_R",
     "O4": "O_1",
+    "O5": "O_3",
     "F1": "F_",
     "Al1": "Al3",
     "Si1": "Si3",
@@ -323,43 +325,62 @@ def generate_dreiding_gin(
     z: np.ndarray,
     pos: np.ndarray,
     cell: Optional[np.ndarray],
-    opt_keywords: Sequence[str] = ("opti", "conp", "lbfgs"),
+    opt_keywords: Sequence[str] = ("opti", "conj", "fix_molecule"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
-    max_cycles: int = 1000,
+    max_cycles: int = 300,
     output_cif_name: Optional[str] = None,
-    gtol: float = 0.005,
+    gtol: float = 0.01,
     lbfgs_order: int = 20,
+    rigid_host_mask: Optional[np.ndarray] = None,
+    switch_to_lbfgs_cycle: Optional[int] = None,
+    rtol_override: Optional[float] = 1.20,
 ) -> str:
-    """生成标准 GULP 6.2 Dreiding 力场结构弛豫输入文件 (.gin)。
+    """生成标准 GULP 6.2 Dreiding 力场输入文件 (.gin)，严格对齐 OSDB 固定纯硅骨架协议。
 
-    严格遵循 GULP 6.2 官方规范（Examples/example50.gin 与 optim.F90/methodok.F90）：
-    1. `frac` 坐标块使用不含下划线的原子标签（Si1/O1/C1/C2/N1/H1 等），并在 `library dreiding`
-       前显式声明 `species` 映射块将每个标签绑定至 dreiding.lib 符号（Si3/O_3/C_3/C_R/N_3/H_ 等），
-       彻底根除带下划线符号被跳过导致的 0 势能问题；
-    2. 复合物与气相 OSDA 的客体原子均严格按分子内共价连接分型，确保气相与吸附态力场类型 100% 一致；
-    3. 默认采用一阶拟牛顿优化器 `lbfgs`（跳过 O(N²) 精确解析二阶 Hessian 矩阵求逆，对 250~350 原子
-       复合物单次弛豫提速 20~50x），dreiding 模式下禁用 qeq（默认 noelectrostatics）。
+    核心规范（遵循 GULP 6.2 官方手册 + Schwalbe-Koda & Gómez-Bombarelli, J. Chem. Phys. 2021）：
+    1. `frac` 使用无下划线原子标签（Si1/O1/C1/C2/N1/H1/O5 等），并在 `library dreiding` 前声明 `species` 映射块；
+    2. 当传入 `rigid_host_mask`（True=骨架 Si/O，False=客体 OSDA）时，按 GULP `@@fractional` 规范省略
+       `conp/conv`，以 `cell ... 0 0 0 0 0 0` + 骨架 `0 0 0` / 客体 `1 1 1` 标志固定纯硅骨架与晶胞、
+       仅弛豫孔腔内 OSDA，并输出 `nobond` 阻断未弛豫近接触导致的虚假主客体共价键；
+    3. 所有优化启用 `fix_molecule`（仅锁定初始键连拓扑、不锁定坐标）与 `rtol 1.20`，彻底杜绝线搜索拉伸
+       触发 `Bond length in molecule has exceeded tolerance`，并采用纯一阶 `conj -> lbfgs` 零二阶导加速。
     """
     is_periodic = cell is not None
     kw = [str(k).lower() for k in opt_keywords]
-    if is_periodic:
+    is_single = "single" in kw
+    use_rigid_host = (
+        (not is_single)
+        and is_periodic
+        and (rigid_host_mask is not None)
+        and bool(np.any(rigid_host_mask))
+        and bool(np.any(~rigid_host_mask))
+    )
+
+    if is_single:
+        kw = [k for k in kw if k not in ("opti", "conp", "conv", "conj", "conjugate", "lbfgs", "bfgs", "molmec", "fix", "fix_molecule")]
+        if "single" not in kw:
+            kw.insert(0, "single")
+    elif use_rigid_host:
+        # GULP @@fractional 规范：使用逐原子 0 0 0 / 1 1 1 标志时必须省略 conp/conv，否则标志会被覆盖
+        kw = [k for k in kw if k not in ("conp", "conv", "molmec")]
+        if "opti" not in kw:
+            kw.insert(0, "opti")
+    elif is_periodic:
         kw = [k for k in kw if k != "molmec"]
+        if "opti" not in kw:
+            kw.insert(0, "opti")
     else:
-        # 气相孤立 OSDA 置于 >=40 Å 定容真空超胞中按标准 cell+frac 弛豫：
-        # 周期镜像间距 >= 28 Å >> Dreiding 12.5 Å 截断半径，物理上与无限真空严格等价
+        # 气相孤立 OSDA 置于 >=40 Å 定容真空超胞中弛豫，镜像间距 >= 28 Å >> 12.5 Å 截断半径
         kw = [k for k in kw if k not in ("conp", "conv", "prop", "molmec")]
+        if "opti" not in kw:
+            kw.insert(0, "opti")
         kw.append("conv")
-    if not kw:
-        kw = ["opti", "conv"] if not is_periodic else ["opti"]
-    if "opti" not in kw and "single" not in kw:
-        kw.insert(0, "opti")
 
     lib_stem = force_field_lib.replace(".lib", "")
     is_dreiding = "dreiding" in lib_stem.lower()
     cm = (charge_method or "").strip().lower()
 
-    # 防御性清洗：dreiding 模式下严禁同时传入 qeq，自动切换为 noelectrostatics
     if is_dreiding or ("molq" in kw):
         kw = [k for k in kw if k != "qeq"]
         if cm == "qeq" or not cm:
@@ -369,15 +390,22 @@ def generate_dreiding_gin(
         kw.append(cm)
 
     atom_labels = _assign_structure_dreiding_labels(z, pos, cell)
+    if use_rigid_host and rigid_host_mask is not None:
+        # 客体氧使用独立标签 O5（同样映射至 O_3），避免 nobond 误伤客体分子内成键
+        for idx in range(len(atom_labels)):
+            if (not bool(rigid_host_mask[idx])) and atom_labels[idx] == "O1":
+                atom_labels[idx] = "O5"
 
-    lines: List[str] = [
-        " ".join(kw),
-        f"maxcyc {int(max_cycles)}",
-    ]
-    if "opti" in kw:
+    lines: List[str] = [" ".join(kw)]
+    if not is_single:
+        lines.append(f"maxcyc {int(max_cycles)}")
         if gtol is not None and gtol > 0:
             lines.append(f"gtol opt {float(gtol):.5f}")
-        if "lbfgs" in kw and lbfgs_order > 0:
+        if switch_to_lbfgs_cycle is not None and switch_to_lbfgs_cycle > 0 and ("conj" in kw or "conjugate" in kw):
+            lines.append(f"switch_minimiser lbfgs cycle {int(switch_to_lbfgs_cycle)}")
+            if lbfgs_order > 0:
+                lines.append(f"lbfgs_order {int(lbfgs_order)}")
+        elif "lbfgs" in kw and lbfgs_order > 0:
             lines.append(f"lbfgs_order {int(lbfgs_order)}")
     lines.extend(
         [
@@ -392,13 +420,19 @@ def generate_dreiding_gin(
         inv_cell = np.linalg.inv(cell)
         frac = (pos @ inv_cell) % 1.0
         lines.append("cell")
-        lines.append(f"{a:.6f} {b:.6f} {c:.6f} {alpha:.4f} {beta:.4f} {gamma:.4f}")
+        if use_rigid_host:
+            lines.append(f"{a:.6f} {b:.6f} {c:.6f} {alpha:.4f} {beta:.4f} {gamma:.4f} 0 0 0 0 0 0")
+        else:
+            lines.append(f"{a:.6f} {b:.6f} {c:.6f} {alpha:.4f} {beta:.4f} {gamma:.4f}")
         lines.append("frac")
-        for lbl, fc in zip(atom_labels, frac):
-            lines.append(f"{lbl:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
+        for idx, (lbl, fc) in enumerate(zip(atom_labels, frac)):
+            if use_rigid_host and rigid_host_mask is not None:
+                flag = "0 0 0" if bool(rigid_host_mask[idx]) else "1 1 1"
+                lines.append(f"{lbl:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f} 0.0 1.0 0.0 {flag}")
+            else:
+                lines.append(f"{lbl:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
     else:
         centered = pos - pos.mean(axis=0, keepdims=True)
-        # 动态确保真空盒边长 >= 40 Å 且至少比分子跨度大 28 Å
         span = float(np.max(np.ptp(centered, axis=0))) if centered.shape[0] > 1 else 4.0
         box_l = max(40.0, span + 28.0)
         frac = ((centered + 0.5 * box_l) / box_l) % 1.0
@@ -408,7 +442,7 @@ def generate_dreiding_gin(
         for lbl, fc in zip(atom_labels, frac):
             lines.append(f"{lbl:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
 
-    # 显式输出 GULP 6.2 species -> Dreiding 库符号映射块（仅包含当前体系实际出现的原子标签）
+    # 显式输出 GULP 6.2 species -> Dreiding 库符号映射块
     seen_labels: List[str] = []
     for lbl in atom_labels:
         if lbl not in seen_labels:
@@ -419,8 +453,19 @@ def generate_dreiding_gin(
             lib_sym = DREIDING_LABEL_TO_LIB.get(lbl, "C_3")
             lines.append(f"{lbl:<4s} core {lib_sym}")
 
+    # 显式阻断主客体间虚假共价成键（仅保留非键 vdW 相互作用）
+    if use_rigid_host and rigid_host_mask is not None:
+        host_sp = sorted({atom_labels[i] for i in range(len(atom_labels)) if bool(rigid_host_mask[i])})
+        guest_sp = sorted({atom_labels[i] for i in range(len(atom_labels)) if not bool(rigid_host_mask[i])})
+        for hs in host_sp:
+            for gs in guest_sp:
+                if hs != gs:
+                    lines.append(f"nobond {hs} {gs}")
+
     lines.append(f"library {lib_stem}")
-    if output_cif_name and is_periodic:
+    if is_dreiding and rtol_override is not None and rtol_override > 0:
+        lines.append(f"rtol {float(rtol_override):.2f}")
+    if output_cif_name and is_periodic and not is_single:
         lines.append(f"output cif {output_cif_name}")
     return "\n".join(lines) + "\n"
 
@@ -428,6 +473,8 @@ def generate_dreiding_gin(
 def parse_gulp_got_energy(got_text: str) -> Tuple[Optional[float], bool, str]:
     """从 GULP 6.2 输出 (.got) 提取最终总能量并统一换算为 kJ/mol。
 
+    特别修复：GULP 在 single / 汇总块中会输出 `Total lattice energy = xxx kJ/(mole unit cells)`，
+    必须显式识别 `kJ/(mole ...)` 与 `kJ/mol`，严禁误当 eV 重复乘 96.4853！
     返回: (energy_kj_mol | None, converged: bool, diagnostic_msg: str)
     """
     converged = bool(
@@ -438,21 +485,26 @@ def parse_gulp_got_energy(got_text: str) -> Tuple[Optional[float], bool, str]:
         err_msg = err_m.group(0).strip() if err_m else "GULP reported ERROR"
         return None, False, err_msg
 
-    # 按优先顺序匹配最终弛豫能量或总晶格能（兼容周期晶胞与气相分子的 eV / kJ/mol 输出）
+    # 显式匹配 eV / kJ/mol / kJ/(mole unit cells) 单位，避免 kJ/(mole...) 漏匹配后被二次乘以 96.485
+    unit_pat = r"(eV|kJ/\(mole[^)]*\)|kJ/mol|kJ)"
     patterns = [
-        r"Final\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
-        r"Final\s+enthalpy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
-        r"Total\s+lattice\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
-        r"Total\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*(eV|kJ/mol|kj/mol)?",
+        rf"Final\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*{unit_pat}?",
+        rf"Final\s+enthalpy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*{unit_pat}?",
+        rf"Total\s+lattice\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*{unit_pat}?",
+        rf"Total\s+energy\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)\s*{unit_pat}?",
     ]
     for pat in patterns:
         matches = re.findall(pat, got_text, flags=re.I)
         if matches:
-            val_str, unit_str = matches[-1]
+            # 若存在多个匹配（如同时有 eV 与 kJ/(mole unit cells) 行），优先选带明确单位的最后一项
+            tagged = [m for m in matches if m[1].strip()]
+            val_str, unit_str = tagged[-1] if tagged else matches[-1]
             val = float(val_str.replace("D", "E").replace("d", "e"))
             unit = (unit_str or "eV").strip().lower()
-            energy_kj = val if "kj" in unit else val * EV_TO_KJ_MOL
-            return energy_kj, converged, "ok" if converged else "unconverged_final_energy"
+            energy_kj = val if unit.startswith("kj") else val * EV_TO_KJ_MOL
+            is_single_ok = bool(re.search(r"single\s+point|Components\s+of\s+energy", got_text, re.I))
+            eff_conv = converged or (is_single_ok and "optimise" not in got_text.lower())
+            return energy_kj, eff_conv, "ok" if eff_conv else "unconverged_final_energy"
 
     return None, False, "energy_not_found_in_got"
 
@@ -469,48 +521,56 @@ def run_native_gulp_relaxation(
     opt_keywords: Sequence[str] = ("opti", "conp"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
-    max_cycles: int = 500,
+    max_cycles: int = 300,
     save_relaxed_cif: bool = False,
+    rigid_host_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """原生 GULP 6.2 .gin/.got 子进程弛豫驱动（强制 timeout 超时熔断，异常时自动回退 conv / fix）。"""
+    """原生 GULP 6.2 .gin/.got 子进程弛豫驱动（零二阶导 conj->lbfgs + fix_molecule + 硬超时熔断）。"""
     work_dir.mkdir(parents=True, exist_ok=True)
     gin_path = work_dir / f"{job_name}.gin"
     got_path = work_dir / f"{job_name}.got"
-    cif_name = f"{job_name}_relaxed.cif" if (save_relaxed_cif and cell is not None) else None
+    is_single_req = any(str(k).lower() == "single" for k in opt_keywords)
+    cif_name = f"{job_name}_relaxed.cif" if (save_relaxed_cif and cell is not None and not is_single_req) else None
 
     env = os.environ.copy()
     if gulp_lib is not None:
         env["GULP_LIB"] = str(gulp_lib)
 
-    # 纯一阶稳健优化策略（彻底避开 300 原子体系 O(N²) 精确解析 Hessian 计算瓶颈，且严禁 fix）：
-    # 1. 首选 L-BFGS（lbfgs_order=20, gtol=0.005, maxcyc>=1000）：零二阶导，单次仅需数秒即可精确收敛；
-    # 2. 若初始构象近接触剧烈导致 L-BFGS 线搜索受阻，自动回退纯共轭梯度 conj（maxcyc>=1500）；
-    # 3. 周期变胞仍失败时最后回退定容 conv + lbfgs / conj。
-    base_kw = tuple(
-        k for k in opt_keywords if str(k).lower() not in ("fix", "conj", "conjugate", "lbfgs", "bfgs")
-    )
-    if not base_kw:
-        base_kw = ("opti", "conp") if cell is not None else ("opti", "conv")
-
-    eff_lbfgs_cyc = max(int(max_cycles), 1000)
-    eff_conj_cyc = max(int(max_cycles), 1500)
-
-    attempt_specs: List[Tuple[Sequence[str], int]] = [
-        (base_kw + ("lbfgs",), eff_lbfgs_cyc),
-        (base_kw + ("conj",), eff_conj_cyc),
-    ]
-    if cell is not None and any(str(k).lower() == "conp" for k in base_kw):
-        conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in base_kw)
-        attempt_specs.append((conv_kw + ("lbfgs",), eff_lbfgs_cyc))
-        attempt_specs.append((conv_kw + ("conj",), eff_conj_cyc))
+    # 构造零二阶导渐进优化方案：(keywords, max_cycles, switch_to_lbfgs_cycle, gtol)
+    if is_single_req:
+        attempt_specs: List[Tuple[Sequence[str], int, Optional[int], float]] = [
+            (("single",), 1, None, 0.01),
+        ]
+    elif cell is None:
+        # 气相孤立 OSDA（30~60 原子）：15 步 conj 消除初始键张力后切 L-BFGS，约 0.5~1.5s 精确收敛
+        attempt_specs = [
+            (("opti", "conv", "conj", "fix_molecule"), max(int(max_cycles), 400), 15, 0.005),
+            (("opti", "conv", "conj", "fix_molecule"), max(int(max_cycles), 600), None, 0.005),
+        ]
+    elif rigid_host_mask is not None and bool(np.any(rigid_host_mask)) and bool(np.any(~rigid_host_mask)):
+        # OSDB 固定纯硅骨架 + 弛豫客体协议：先 20 步 conj 消除对接近接触，再切 L-BFGS 快速收敛
+        attempt_specs = [
+            (("opti", "conj", "fix_molecule"), min(max(int(max_cycles), 250), 350), 20, 0.01),
+            (("opti", "conj", "fix_molecule"), min(max(int(max_cycles), 300), 400), None, 0.01),
+        ]
+    else:
+        base_kw = tuple(
+            k for k in opt_keywords if str(k).lower() not in ("fix", "fix_molecule", "conj", "conjugate", "lbfgs", "bfgs")
+        )
+        if not base_kw:
+            base_kw = ("opti", "conp")
+        attempt_specs = [
+            (base_kw + ("conj", "fix_molecule"), min(max(int(max_cycles), 300), 500), 25, 0.01),
+            (base_kw + ("conj", "fix_molecule"), min(max(int(max_cycles), 400), 600), None, 0.01),
+        ]
 
     t0 = time.perf_counter()
     last_diag = "unknown_error"
     best_unconverged: Optional[Dict[str, Any]] = None
 
-    for attempt_idx, (attempt_kw, attempt_max_cyc) in enumerate(attempt_specs):
+    for attempt_idx, (attempt_kw, attempt_max_cyc, switch_cyc, attempt_gtol) in enumerate(attempt_specs):
         rem = float(timeout_sec) - (time.perf_counter() - t0)
-        if attempt_idx > 0 and best_unconverged is not None and rem < 15.0:
+        if attempt_idx > 0 and best_unconverged is not None and rem < 20.0:
             break
         rem = max(0.5, rem)
         gin_text = generate_dreiding_gin(
@@ -522,6 +582,9 @@ def run_native_gulp_relaxation(
             force_field_lib=force_field_lib,
             max_cycles=attempt_max_cyc,
             output_cif_name=cif_name,
+            gtol=attempt_gtol,
+            rigid_host_mask=rigid_host_mask,
+            switch_to_lbfgs_cycle=switch_cyc,
         )
         gin_path.write_text(gin_text, encoding="utf-8")
 
@@ -762,16 +825,49 @@ def verify_single_complex_task(
             raise RuntimeError(f"缺少空分子筛骨架 {zeo_code} 的参考弛豫能量。")
 
         z_all, pos_all, cell = load_structure_arrays(complex_cif)
+        dist_all, _ = compute_mic_distances(pos_all, cell, image_range=1)
+        seg_all = segment_host_guest(z_all, dist_all)
+        is_guest_mask = np.asarray(seg_all["is_guest"], dtype=bool)
+        rigid_host_mask = ~is_guest_mask
+
         z_guest, pos_guest, n_osda, n_si = _extract_single_guest_coords(z_all, pos_all, cell)
         row["n_osda"] = n_osda
         row["n_si"] = n_si
 
-        # 1. 复合物结构弛豫（先尝试 GULPy，否则原生 .gin/.got 驱动）
+        # 0. 直接对当前复合物的精确固定骨架坐标做单点能计算（~0.15s），
+        #    保证与复合物中纯硅骨架的 Dreiding 内部键角张力精确抵消至 0.0000 kJ/mol
+        e_zeo = float(empty_zeolite_energies[zeo_code])
+        if bool(np.any(rigid_host_mask)):
+            zeo_sp_res = run_native_gulp_relaxation(
+                gulp_bin=gulp_bin,
+                gulp_lib=gulp_lib,
+                z=z_all[rigid_host_mask],
+                pos=pos_all[rigid_host_mask],
+                cell=cell,
+                work_dir=job_dir,
+                job_name="host_single",
+                timeout_sec=min(30, int(timeout_sec)),
+                opt_keywords=("single",),
+                charge_method=charge_method,
+                force_field_lib=force_field_lib,
+                max_cycles=1,
+                save_relaxed_cif=False,
+            )
+            if zeo_sp_res["status"] == "timeout":
+                row["status"] = "timeout"
+                row["error"] = f"host_single:{zeo_sp_res['error']}"
+                row["gulp_elapsed_sec"] = round(time.perf_counter() - t_start, 3)
+                return row
+            if zeo_sp_res["status"] == "ok" and math.isfinite(float(zeo_sp_res["energy_kj"])):
+                e_zeo = float(zeo_sp_res["energy_kj"])
+
+        # 1. 复合物结构弛豫（OSDB 固定纯硅骨架 + 弛豫孔腔客体 + nobond 防主客体虚假成键）
         gulpy_res = _try_run_with_gulpy(gulp_bin, gulp_lib, complex_cif, timeout_sec=timeout_sec)
         if gulpy_res is not None:
             comp_res = gulpy_res
             row["driver"] = "gulpy"
         else:
+            rem_comp = max(1, int(math.ceil(float(timeout_sec) - (time.perf_counter() - t_start))))
             comp_res = run_native_gulp_relaxation(
                 gulp_bin=gulp_bin,
                 gulp_lib=gulp_lib,
@@ -780,12 +876,13 @@ def verify_single_complex_task(
                 cell=cell,
                 work_dir=job_dir,
                 job_name="complex",
-                timeout_sec=timeout_sec,
+                timeout_sec=rem_comp,
                 opt_keywords=opt_keywords,
                 charge_method=charge_method,
                 force_field_lib=force_field_lib,
                 max_cycles=max_cycles,
                 save_relaxed_cif=True,
+                rigid_host_mask=rigid_host_mask,
             )
 
         if comp_res["status"] != "ok":
@@ -795,7 +892,9 @@ def verify_single_complex_task(
             return row
 
         # 2. 孤立气相 OSDA 能量最小化（按剩余时间预算设硬超时）
-        rem_timeout = max(20, int(timeout_sec - (time.perf_counter() - t_start)))
+        rem_timeout = max(1, int(math.ceil(float(timeout_sec) - (time.perf_counter() - t_start))))
+        if timeout_sec >= 30:
+            rem_timeout = max(20, rem_timeout)
         gas_res = run_native_gulp_relaxation(
             gulp_bin=gulp_bin,
             gulp_lib=gulp_lib,
@@ -820,7 +919,6 @@ def verify_single_complex_task(
 
         # 3. 按公式 (154) 计算真实力场结合能 (OSDA 与 Si 双单位)
         e_complex = float(comp_res["energy_kj"])
-        e_zeo = float(empty_zeolite_energies[zeo_code])
         e_osda_gas = float(gas_res["energy_kj"])
         e_bind_osda = (e_complex - e_zeo - float(n_osda) * e_osda_gas) / float(n_osda)
         e_bind_si = (float(n_osda) / float(n_si)) * e_bind_osda
@@ -880,6 +978,7 @@ def compute_or_load_empty_zeolite_energies(
         if not cif_p.exists():
             continue
         z, pos, cell = load_structure_arrays(cif_p)
+        # 按 OSDB 固定纯硅骨架协议，空骨架参考能直接取同一几何的 single point 能量（~0.15s）
         res = run_native_gulp_relaxation(
             gulp_bin=gulp_bin,
             gulp_lib=gulp_lib,
@@ -888,11 +987,11 @@ def compute_or_load_empty_zeolite_energies(
             cell=cell,
             work_dir=work_root / f"empty_{code_u}",
             job_name=f"empty_{code_u}",
-            timeout_sec=timeout_sec,
-            opt_keywords=opt_keywords,
+            timeout_sec=min(60, timeout_sec),
+            opt_keywords=("single",),
             charge_method=charge_method,
             force_field_lib=force_field_lib,
-            max_cycles=max_cycles,
+            max_cycles=1,
             save_relaxed_cif=False,
         )
         if res["status"] == "ok" and math.isfinite(res["energy_kj"]):
