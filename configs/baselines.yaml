@@ -8,9 +8,9 @@ common:
   splits: ["random", "osda_scaffold", "zeolite_topology"]
   external_test: "zenodo_15657107_moler"
   epochs_smoke: 12
-  epochs_full: 20
-  patience: 4
-  warmup_epochs: 2
+  epochs_full: 15
+  patience: 3
+  warmup_epochs: 1
   num_workers: 4
   batch_size: 32
   grad_accum_steps: 4
