@@ -892,11 +892,41 @@ def _lmdb_pool_key(store_path: Path, pid: Optional[int] = None) -> Tuple[int, st
     return (cur_pid, str(store_path.resolve()))
 
 
+def _cleanup_inherited_lmdb_handles() -> None:
+    """POSIX fork 后在子进程中清理父进程遗留的只读 LMDB 句柄，彻底杜绝 py-lmdb 3.0 报 already open。"""
+    global _LMDB_POOL_LOCK
+    cur_pid = os.getpid()
+    _LMDB_POOL_LOCK = threading.Lock()
+    stale_keys = [k for k in list(_LMDB_READONLY_POOL.keys()) if k[0] != cur_pid]
+    for k in stale_keys:
+        entry = _LMDB_READONLY_POOL.pop(k, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except Exception:
+                pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_cleanup_inherited_lmdb_handles)
+
+
 def _acquire_readonly_lmdb(store_path: Path) -> Any:
     import lmdb
 
-    key = _lmdb_pool_key(store_path)
+    cur_pid = os.getpid()
+    key = _lmdb_pool_key(store_path, pid=cur_pid)
     with _LMDB_POOL_LOCK:
+        # 防御性清理任何非当前 PID 继承的旧句柄（兼容 fork 后热重载等边界情况）
+        stale_keys = [k for k in list(_LMDB_READONLY_POOL.keys()) if k[0] != cur_pid]
+        for sk in stale_keys:
+            old_entry = _LMDB_READONLY_POOL.pop(sk, None)
+            if old_entry is not None:
+                try:
+                    old_entry[0].close()
+                except Exception:
+                    pass
+
         entry = _LMDB_READONLY_POOL.get(key)
         if entry is not None:
             entry[1] += 1
