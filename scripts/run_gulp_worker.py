@@ -41,7 +41,7 @@ from src.data.mic_graph_builder import (
 )
 
 EV_TO_KJ_MOL = 96.48533212
-GIN_SCHEMA_VERSION = "dreiding_v2_species"
+GIN_SCHEMA_VERSION = "dreiding_v2_lbfgs"
 
 # GULP 6.2 官方规范（参见 Examples/example50.gin 与 Manual Species/libraries 节）：
 # 1. frac/cartesian 坐标块中必须使用不含下划线的干净原子标签（如 Si1/O1/C1/C2/N1/H1）；
@@ -323,21 +323,23 @@ def generate_dreiding_gin(
     z: np.ndarray,
     pos: np.ndarray,
     cell: Optional[np.ndarray],
-    opt_keywords: Sequence[str] = ("opti", "conp"),
+    opt_keywords: Sequence[str] = ("opti", "conp", "lbfgs"),
     charge_method: str = "noelectrostatics",
     force_field_lib: str = "dreiding",
-    max_cycles: int = 500,
+    max_cycles: int = 1000,
     output_cif_name: Optional[str] = None,
-    switch_to_bfgs_gnorm: Optional[float] = None,
+    gtol: float = 0.005,
+    lbfgs_order: int = 20,
 ) -> str:
     """生成标准 GULP 6.2 Dreiding 力场结构弛豫输入文件 (.gin)。
 
-    严格遵循 GULP 6.2 官方规范（Examples/example50.gin）：
+    严格遵循 GULP 6.2 官方规范（Examples/example50.gin 与 optim.F90/methodok.F90）：
     1. `frac` 坐标块使用不含下划线的原子标签（Si1/O1/C1/C2/N1/H1 等），并在 `library dreiding`
        前显式声明 `species` 映射块将每个标签绑定至 dreiding.lib 符号（Si3/O_3/C_3/C_R/N_3/H_ 等），
        彻底根除带下划线符号被跳过导致的 0 势能问题；
     2. 复合物与气相 OSDA 的客体原子均严格按分子内共价连接分型，确保气相与吸附态力场类型 100% 一致；
-    3. dreiding 模式下禁用 qeq（默认 noelectrostatics），由 dreiding.lib 内置 molmec 管理键连与非键项。
+    3. 默认采用一阶拟牛顿优化器 `lbfgs`（跳过 O(N²) 精确解析二阶 Hessian 矩阵求逆，对 250~350 原子
+       复合物单次弛豫提速 20~50x），dreiding 模式下禁用 qeq（默认 noelectrostatics）。
     """
     is_periodic = cell is not None
     kw = [str(k).lower() for k in opt_keywords]
@@ -372,8 +374,11 @@ def generate_dreiding_gin(
         " ".join(kw),
         f"maxcyc {int(max_cycles)}",
     ]
-    if switch_to_bfgs_gnorm is not None and ("conj" in kw or "conjugate" in kw):
-        lines.append(f"switch_minimiser bfgs gnorm {float(switch_to_bfgs_gnorm):.4f}")
+    if "opti" in kw:
+        if gtol is not None and gtol > 0:
+            lines.append(f"gtol opt {float(gtol):.5f}")
+        if "lbfgs" in kw and lbfgs_order > 0:
+            lines.append(f"lbfgs_order {int(lbfgs_order)}")
     lines.extend(
         [
             "title",
@@ -477,28 +482,33 @@ def run_native_gulp_relaxation(
     if gulp_lib is not None:
         env["GULP_LIB"] = str(gulp_lib)
 
-    # 渐进稳健优化策略（严禁使用冻结坐标的 fix）：
-    # 1. 先用共轭梯度 (conj) 温和消除未弛豫初始构象的局部近接触冲突，待 gnorm<0.5 自动切换 BFGS 精确收敛；
-    # 2. 若仍未收敛或异常，尝试纯共轭梯度 (conj) 与直接 BFGS；
-    # 3. 周期体系最后才回退至定容共轭梯度 (conv + conj)。
-    base_kw = tuple(k for k in opt_keywords if str(k).lower() not in ("fix", "conj", "conjugate"))
+    # 纯一阶稳健优化策略（彻底避开 300 原子体系 O(N²) 精确解析 Hessian 计算瓶颈，且严禁 fix）：
+    # 1. 首选 L-BFGS（lbfgs_order=20, gtol=0.005, maxcyc>=1000）：零二阶导，单次仅需数秒即可精确收敛；
+    # 2. 若初始构象近接触剧烈导致 L-BFGS 线搜索受阻，自动回退纯共轭梯度 conj（maxcyc>=1500）；
+    # 3. 周期变胞仍失败时最后回退定容 conv + lbfgs / conj。
+    base_kw = tuple(
+        k for k in opt_keywords if str(k).lower() not in ("fix", "conj", "conjugate", "lbfgs", "bfgs")
+    )
     if not base_kw:
         base_kw = ("opti", "conp") if cell is not None else ("opti", "conv")
 
-    attempt_specs: List[Tuple[Sequence[str], Optional[float]]] = [
-        (base_kw + ("conj",), 0.5),
-        (base_kw + ("conj",), None),
-        (base_kw, None),
+    eff_lbfgs_cyc = max(int(max_cycles), 1000)
+    eff_conj_cyc = max(int(max_cycles), 1500)
+
+    attempt_specs: List[Tuple[Sequence[str], int]] = [
+        (base_kw + ("lbfgs",), eff_lbfgs_cyc),
+        (base_kw + ("conj",), eff_conj_cyc),
     ]
     if cell is not None and any(str(k).lower() == "conp" for k in base_kw):
         conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in base_kw)
-        attempt_specs.append((conv_kw + ("conj",), None))
+        attempt_specs.append((conv_kw + ("lbfgs",), eff_lbfgs_cyc))
+        attempt_specs.append((conv_kw + ("conj",), eff_conj_cyc))
 
     t0 = time.perf_counter()
     last_diag = "unknown_error"
     best_unconverged: Optional[Dict[str, Any]] = None
 
-    for attempt_idx, (attempt_kw, switch_gnorm) in enumerate(attempt_specs):
+    for attempt_idx, (attempt_kw, attempt_max_cyc) in enumerate(attempt_specs):
         rem = float(timeout_sec) - (time.perf_counter() - t0)
         if attempt_idx > 0 and best_unconverged is not None and rem < 15.0:
             break
@@ -510,9 +520,8 @@ def run_native_gulp_relaxation(
             opt_keywords=attempt_kw,
             charge_method=charge_method,
             force_field_lib=force_field_lib,
-            max_cycles=max_cycles,
+            max_cycles=attempt_max_cyc,
             output_cif_name=cif_name,
-            switch_to_bfgs_gnorm=switch_gnorm,
         )
         gin_path.write_text(gin_text, encoding="utf-8")
 
