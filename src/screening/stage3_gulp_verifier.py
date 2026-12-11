@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -135,8 +137,9 @@ def run_stage3_gulp_verification(
     use_subprocess_worker: bool = True,
     summary_json_path: Optional[PathLike] = None,
     star_candidates_json_path: Optional[PathLike] = None,
+    poses_archive_tar: Optional[PathLike] = None,
 ) -> Dict[str, Any]:
-    """端到端调度 Stage 3 GULP 6.2 力场弛豫验证与统计汇总。"""
+    """端到端调度 Stage 3 GULP 6.2 力场弛豫验证与统计汇总（支持跨 Colab 会话自动解包云盘 CIF 归档）。"""
     cfg = (
         load_yaml(screening_cfg)
         if isinstance(screening_cfg, (str, Path))
@@ -144,7 +147,8 @@ def run_stage3_gulp_verification(
     )
     s3 = cfg.get("stage3_gulp", {})
     timeout_sec = int(s3.get("task_timeout_sec", 240))
-    num_workers = int(s3.get("num_workers", 4))
+    req_workers = int(s3.get("num_workers", -1))
+    num_workers = (os.cpu_count() or 2) if req_workers <= 0 else req_workers
     max_cycles = int(s3.get("max_opt_cycles", 500))
     opt_keywords = tuple(s3.get("opt_keywords", ["opti", "conp"]))
     charge_method = str(s3.get("charge_method", "noelectrostatics"))
@@ -152,13 +156,41 @@ def run_stage3_gulp_verification(
 
     manifest_p = Path(gulp_manifest_json)
     manifest_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+    tasks = list(manifest_data.get("tasks", []))
+
+    # 跨会话自动恢复 Top 60 对接 CIF：若本地路径不存在且云盘归档存在，自动解压并重映射 complex_cif 路径
+    needs_unpack = any(not Path(str(t.get("complex_cif", ""))).exists() for t in tasks)
+    remapped = False
+    if needs_unpack and poses_archive_tar is not None and Path(poses_archive_tar).exists():
+        extract_dir = Path(work_dir) / "extracted_top60_poses"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(poses_archive_tar, "r:gz") as tf:
+            tf.extractall(extract_dir)
+        new_tasks = []
+        for t in tasks:
+            tc = dict(t)
+            orig_p = Path(str(tc.get("complex_cif", "")))
+            if not orig_p.exists():
+                cand_name = str(tc.get("complex_cif_name") or orig_p.name)
+                cand_p = extract_dir / cand_name
+                if cand_p.exists():
+                    tc["complex_cif"] = str(cand_p)
+                    remapped = True
+            new_tasks.append(tc)
+        tasks = new_tasks
+        manifest_data = dict(manifest_data)
+        manifest_data["tasks"] = tasks
+        print(f"[Stage3-GULP] 已从云盘归档解包 Top 60 对接构象至本地: {extract_dir}")
 
     # smoke 模式下裁剪待验证复合物数量，控制 5 分钟内跑完
     if run_mode == "smoke":
         limit = int(s3.get("smoke_max_complexes", 2))
         manifest_data = dict(manifest_data)
-        manifest_data["tasks"] = list(manifest_data.get("tasks", []))[:limit]
+        manifest_data["tasks"] = tasks[:limit]
         effective_manifest = Path(work_dir) / "stage3_smoke_manifest.json"
+        atomic_save_json(effective_manifest, manifest_data)
+    elif remapped:
+        effective_manifest = Path(work_dir) / "stage3_remapped_manifest.json"
         atomic_save_json(effective_manifest, manifest_data)
     else:
         effective_manifest = manifest_p

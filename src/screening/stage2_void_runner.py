@@ -17,11 +17,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import warnings
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -29,10 +32,23 @@ import numpy as np
 import pandas as pd
 import torch
 
-from ..data.lmdb_dataset import collate_multi_conformer_sets, dict_to_graph_data
+from ..data.lmdb_dataset import (
+    SingleConformerLMDBDataset,
+    StreamingSingleLMDBWriter,
+    _pack_obj,
+    collate_multi_conformer_sets,
+    dict_to_graph_data,
+)
 from ..data.mic_graph_builder import MICGraphBuilder
 from ..engine.trainer_stage1 import _autocast_ctx, resolve_device_and_amp
-from ..utils.colab_sync import atomic_save_json, atomic_write_text, get_repo_root, load_yaml
+from ..utils.colab_sync import (
+    atomic_copy_file,
+    atomic_save_json,
+    atomic_write_text,
+    get_repo_root,
+    load_yaml,
+    stage_lmdb_to_local_ssd,
+)
 
 PathLike = Union[str, Path]
 
@@ -112,7 +128,8 @@ def dispatch_void_docking(
     if not all_tasks:
         return []
 
-    n_shards = max(1, min(int(num_workers), len(all_tasks)))
+    eff_workers = (os.cpu_count() or 2) if int(num_workers) <= 0 else int(num_workers)
+    n_shards = max(1, min(eff_workers, len(all_tasks)))
     shards: List[List[Dict[str, Any]]] = [[] for _ in range(n_shards)]
     for i, task in enumerate(all_tasks):
         shards[i % n_shards].append(task)
@@ -507,6 +524,7 @@ def select_pareto_top_candidates(
                     "smiles": str(r["smiles"]),
                     "zeolite_code": target_phase,
                     "complex_cif": str(r[cif_col]),
+                    "complex_cif_name": Path(str(r[cif_col])).name,
                     "hge_pred_osda": float(r[e_col]),
                     "delta_e_sel": float(r["delta_e_sel"]),
                     "sa_score": float(r["sa_score"]),
@@ -519,17 +537,450 @@ def select_pareto_top_candidates(
 
 
 def archive_selected_poses(gulp_tasks: Sequence[Dict[str, Any]], tar_path: PathLike) -> Path:
-    """将优胜候选分子的最佳对接 CIF 打包归档至云盘 stage2_void_poses_tar/。"""
+    """将优胜候选分子的最佳对接 CIF 打包归档至云盘 stage2_void_poses_tar/（本地打包+原子同步）。"""
     dst = Path(tar_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
-    with tarfile.open(tmp, "w:gz") as tf:
-        for t in gulp_tasks:
-            p = Path(t["complex_cif"])
-            if p.exists():
-                tf.add(p, arcname=p.name)
-    os.replace(tmp, dst)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="top60_poses_", suffix=".tar.gz")
+    os.close(tmp_fd)
+    tmp_local = Path(tmp_name)
+    try:
+        with tarfile.open(tmp_local, "w:gz") as tf:
+            seen = set()
+            for t in gulp_tasks:
+                p = Path(t["complex_cif"])
+                if p.exists() and p.name not in seen:
+                    tf.add(p, arcname=p.name)
+                    seen.add(p.name)
+        atomic_copy_file(tmp_local, dst, buffer_mb=16)
+    finally:
+        tmp_local.unlink(missing_ok=True)
     return dst
+
+
+def extract_selected_poses_from_archive(
+    all_poses_tar: PathLike,
+    gulp_tasks: Sequence[Dict[str, Any]],
+    out_top_tar: PathLike,
+) -> Path:
+    """从全量对接归档 tar.gz 中仅抽取 Top 60 优胜构象 CIF，生成轻量云盘归档供纯 CPU Stage 3 使用。"""
+    needed_names = {
+        str(t.get("complex_cif_name") or Path(str(t.get("complex_cif", ""))).name)
+        for t in gulp_tasks
+    }
+    needed_names.discard("")
+    dst = Path(out_top_tar)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="top60_subset_", suffix=".tar.gz")
+    os.close(tmp_fd)
+    tmp_local = Path(tmp_name)
+    try:
+        with tarfile.open(all_poses_tar, "r:gz") as src_tf, tarfile.open(tmp_local, "w:gz") as dst_tf:
+            seen = set()
+            for member in src_tf.getmembers():
+                bname = Path(member.name).name
+                if bname in needed_names and bname not in seen and member.isfile():
+                    fobj = src_tf.extractfile(member)
+                    if fobj is not None:
+                        info = tarfile.TarInfo(name=bname)
+                        info.size = member.size
+                        dst_tf.addfile(info, fobj)
+                        seen.add(bname)
+        atomic_copy_file(tmp_local, dst, buffer_mb=16)
+    finally:
+        tmp_local.unlink(missing_ok=True)
+    return dst
+
+
+_STAGE2_GRAPH_BUILDER: Optional[MICGraphBuilder] = None
+
+
+def _init_stage2_graph_worker(graph_cfg: Dict[str, Any]) -> None:
+    global _STAGE2_GRAPH_BUILDER
+    for env_k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_k] = "1"
+    warnings.filterwarnings("ignore", category=UserWarning, module="pymatgen")
+    _STAGE2_GRAPH_BUILDER = MICGraphBuilder.from_config({"graph": graph_cfg}) if graph_cfg else MICGraphBuilder()
+
+
+def _build_and_pack_cif_record(
+    rec: Dict[str, Any]
+) -> Dict[str, Any]:
+    """多进程工作函数：将单个 (mol_id, zeolite_code) 的 K 个对接 CIF 转为紧凑压缩图字节流。"""
+    b = _STAGE2_GRAPH_BUILDER or MICGraphBuilder()
+    packed_poses: List[Tuple[bytes, str, float, float]] = []
+    if rec.get("status") == "ok" and rec.get("cif_paths"):
+        for cp in rec["cif_paths"]:
+            p = Path(cp)
+            if not p.exists():
+                continue
+            try:
+                g = b.build_from_structure(
+                    p,
+                    smiles=rec.get("smiles", ""),
+                    zeolite_code=rec.get("zeolite_code", "UNK"),
+                    sample_id=f"{rec['mol_id']}_{rec['zeolite_code']}",
+                    y_osda=0.0,
+                    n_osda=float(rec.get("loading", 1)),
+                )
+                packed_poses.append((_pack_obj(g), p.name, float(g["n_osda"]), float(g["n_si"])))
+            except Exception:
+                continue
+    return {
+        "mol_id": str(rec.get("mol_id", "")),
+        "smiles": str(rec.get("smiles", "")),
+        "zeolite_code": str(rec.get("zeolite_code", "UNK")),
+        "loading": int(rec.get("loading", 1)),
+        "status": "ok" if packed_poses else str(rec.get("status", "failed")),
+        "packed_poses": packed_poses,
+    }
+
+
+def _sync_local_lmdb_dir_to_drive(local_lmdb_dir: Path, drive_lmdb_dir: Path) -> Path:
+    """将本地构建完成的 LMDB 目录安全同步至 Google Drive（忽略 lock.mdb）。"""
+    drive_lmdb_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(local_lmdb_dir.iterdir()):
+        if item.is_file() and item.name != "lock.mdb":
+            atomic_copy_file(item, drive_lmdb_dir / item.name, buffer_mb=16)
+    return drive_lmdb_dir
+
+
+def run_stage2a_cpu_docking_and_graphs(
+    stage1_table_path: PathLike,
+    zeolite_cifs: Dict[str, PathLike],
+    screening_cfg: Union[str, Path, Dict[str, Any]],
+    output_docking_manifest_json: PathLike,
+    output_graphs_lmdb_dir: PathLike,
+    output_all_poses_tar: PathLike,
+    local_work_dir: PathLike = "/tmp/zeohge_stage2a_work",
+    graph_cfg: Optional[Dict[str, Any]] = None,
+    run_mode: str = "full",
+    void_python: Optional[PathLike] = None,
+) -> Dict[str, Any]:
+    """Stage 2A（100% 纯 CPU，零 GPU）：VOID 多进程对接 + 全量 CIF 单包归档 + 并行预建 MIC 图 LMDB。
+
+    运行在免费/便宜的 Colab CPU 实例上；产物全部落盘云盘，供 05b 在 T4 GPU 上 5 分钟极速推理。
+    """
+    cfg = (
+        load_yaml(screening_cfg)
+        if isinstance(screening_cfg, (str, Path))
+        else dict(screening_cfg)
+    )
+    s2 = cfg.get("stage2_void_hge", {})
+    fw_cfg = cfg.get("target_zeolites", {}).get("frameworks", {})
+    loadings = {str(k).upper(): int(v.get("default_osda_loading", 1)) for k, v in fw_cfg.items()}
+
+    src_p = Path(stage1_table_path)
+    cand_df = pd.read_parquet(src_p) if src_p.suffix.lower() == ".parquet" else pd.read_csv(src_p)
+    max_cand = int(
+        s2.get("smoke_max_candidates", 12)
+        if run_mode == "smoke"
+        else s2.get("full_max_candidates", 3000)
+    )
+    cand_df = cand_df.head(max_cand).reset_index(drop=True)
+    k_poses = int(s2.get("k_poses_smoke", 5) if run_mode == "smoke" else s2.get("k_poses_full", 8))
+    req_workers = int(s2.get("void_num_workers", -1))
+    n_workers = (os.cpu_count() or 2) if req_workers <= 0 else req_workers
+
+    work_root = Path(local_work_dir)
+    poses_dir = work_root / "void_poses"
+    if poses_dir.exists():
+        shutil.rmtree(poses_dir)
+    poses_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    print(f"[Stage2A-CPU] 启动 VOID 多进程对接: 候选={len(cand_df):,} x {len(zeolite_cifs)} 沸石相, K={k_poses}, CPU核={n_workers}")
+    dock_res = dispatch_void_docking(
+        candidates_df=cand_df,
+        zeolite_cifs=zeolite_cifs,
+        poses_out_dir=poses_dir,
+        work_dir=work_root / "void_worker_manifests",
+        k_poses=k_poses,
+        loadings=loadings,
+        num_workers=n_workers,
+        per_molecule_timeout_sec=int(s2.get("void_per_molecule_timeout_sec", 120)),
+        void_python=void_python,
+    )
+    t_dock = time.perf_counter() - t0
+    n_ok = sum(1 for r in dock_res if r.get("status") == "ok")
+    print(f"[Stage2A-CPU] VOID 对接完成: 成功 {n_ok:,}/{len(dock_res):,} ({t_dock/60.0:.2f} min)")
+
+    # 1. 将全部成功对接 CIF 一次性打包为单个 tar.gz 同步至云盘（规避云盘数万碎文件卡死）
+    t_tar0 = time.perf_counter()
+    tmp_fd, tmp_tar_name = tempfile.mkstemp(prefix="stage2_all_poses_", suffix=".tar.gz")
+    os.close(tmp_fd)
+    tmp_tar_local = Path(tmp_tar_name)
+    cif_count = 0
+    try:
+        with tarfile.open(tmp_tar_local, "w:gz") as tf:
+            seen_cifs = set()
+            for r in dock_res:
+                for cp in r.get("cif_paths", []):
+                    p = Path(cp)
+                    if p.exists() and p.name not in seen_cifs:
+                        tf.add(p, arcname=p.name)
+                        seen_cifs.add(p.name)
+                        cif_count += 1
+        atomic_copy_file(tmp_tar_local, output_all_poses_tar, buffer_mb=16)
+    finally:
+        tmp_tar_local.unlink(missing_ok=True)
+    print(f"[Stage2A-CPU] 全量对接 CIF 归档完成: {cif_count:,} 个构象 -> {Path(output_all_poses_tar).name} ({time.perf_counter() - t_tar0:.1f}s)")
+
+    # 2. 多进程并行预建 MIC 周期图并写入紧凑 LMDB，再原子同步至云盘
+    t_g0 = time.perf_counter()
+    local_lmdb = work_root / f"stage2_docked_graphs_{run_mode}.lmdb"
+    if local_lmdb.exists():
+        shutil.rmtree(local_lmdb)
+
+    ok_recs = [r for r in dock_res if r.get("status") == "ok" and r.get("cif_paths")]
+    manifest_items: List[Dict[str, Any]] = []
+    total_graphs = 0
+
+    try:
+        from tqdm.auto import tqdm
+    except Exception:  # pragma: no cover
+        tqdm = None
+
+    with StreamingSingleLMDBWriter(local_lmdb, map_size_gb=8.0, commit_interval=1000) as writer:
+        if n_workers <= 1 or len(ok_recs) <= 4:
+            _init_stage2_graph_worker(graph_cfg or {})
+            it = tqdm(ok_recs, total=len(ok_recs), desc="Stage2A 预建 MIC 图") if tqdm is not None and len(ok_recs) > 20 else ok_recs
+            for rec in it:
+                built = _build_and_pack_cif_record(rec)
+                idxs: List[int] = []
+                cnames: List[str] = []
+                for blob, cname, n_osda_v, n_si_v in built["packed_poses"]:
+                    meta = writer.append_prepacked(
+                        blob,
+                        {
+                            "sample_id": f"{built['mol_id']}_{built['zeolite_code']}_{len(idxs)}",
+                            "zeolite_code": built["zeolite_code"],
+                            "smiles": built["smiles"],
+                            "y_osda": 0.0,
+                            "y_si": 0.0,
+                        },
+                    )
+                    idxs.append(int(meta["idx"]))
+                    cnames.append(cname)
+                if idxs:
+                    total_graphs += len(idxs)
+                    manifest_items.append(
+                        {
+                            "mol_id": built["mol_id"],
+                            "smiles": built["smiles"],
+                            "zeolite_code": built["zeolite_code"],
+                            "loading": built["loading"],
+                            "lmdb_indices": idxs,
+                            "cif_names": cnames,
+                            "n_osda": float(built["packed_poses"][0][2]),
+                            "n_si": float(built["packed_poses"][0][3]),
+                        }
+                    )
+        else:
+            with ProcessPoolExecutor(
+                max_workers=min(n_workers, len(ok_recs)),
+                initializer=_init_stage2_graph_worker,
+                initargs=(graph_cfg or {},),
+            ) as pool:
+                mapped = pool.map(_build_and_pack_cif_record, ok_recs, chunksize=8)
+                if tqdm is not None:
+                    mapped = tqdm(mapped, total=len(ok_recs), desc=f"Stage2A 并行预建 MIC 图 ({min(n_workers, len(ok_recs))}核)")
+                for built in mapped:
+                    idxs = []
+                    cnames = []
+                    for blob, cname, n_osda_v, n_si_v in built["packed_poses"]:
+                        meta = writer.append_prepacked(
+                            blob,
+                            {
+                                "sample_id": f"{built['mol_id']}_{built['zeolite_code']}_{len(idxs)}",
+                                "zeolite_code": built["zeolite_code"],
+                                "smiles": built["smiles"],
+                                "y_osda": 0.0,
+                                "y_si": 0.0,
+                            },
+                        )
+                        idxs.append(int(meta["idx"]))
+                        cnames.append(cname)
+                    if idxs:
+                        total_graphs += len(idxs)
+                        manifest_items.append(
+                            {
+                                "mol_id": built["mol_id"],
+                                "smiles": built["smiles"],
+                                "zeolite_code": built["zeolite_code"],
+                                "loading": built["loading"],
+                                "lmdb_indices": idxs,
+                                "cif_names": cnames,
+                                "n_osda": float(built["packed_poses"][0][2]),
+                                "n_si": float(built["packed_poses"][0][3]),
+                            }
+                        )
+
+    _sync_local_lmdb_dir_to_drive(local_lmdb, Path(output_graphs_lmdb_dir))
+    t_graph = time.perf_counter() - t_g0
+
+    manifest_payload = {
+        "run_mode": run_mode,
+        "stage1_table_path": str(stage1_table_path),
+        "num_candidates_docked": int(len(cand_df)),
+        "num_docking_tasks_total": int(len(dock_res)),
+        "num_docking_tasks_ok": int(len(manifest_items)),
+        "num_total_pose_graphs": int(total_graphs),
+        "docking_elapsed_sec": round(t_dock, 2),
+        "graph_build_elapsed_sec": round(t_graph, 2),
+        "zeolite_cifs": {str(k).upper(): str(v) for k, v in zeolite_cifs.items()},
+        "items": manifest_items,
+    }
+    atomic_save_json(output_docking_manifest_json, manifest_payload)
+    print(
+        f"[Stage2A-CPU] 全部完成！预建 {total_graphs:,} 个构象图 ({t_graph:.1f}s) -> "
+        f"{Path(output_graphs_lmdb_dir).name} | 接下来请切到 05b (Colab T4 GPU) 进行极速推理！"
+    )
+    return {k: v for k, v in manifest_payload.items() if k != "items"}
+
+
+@torch.no_grad()
+def run_stage2b_gpu_inference_and_pareto(
+    docking_manifest_json: PathLike,
+    docked_graphs_lmdb_drive: PathLike,
+    all_poses_archive_tar: PathLike,
+    stage1_table_path: PathLike,
+    model: torch.nn.Module,
+    known_osdb_smiles: Sequence[str],
+    screening_cfg: Union[str, Path, Dict[str, Any]],
+    output_ranked_csv: PathLike,
+    output_gulp_manifest_json: PathLike,
+    output_top60_poses_tar: PathLike,
+    local_ssd_cache_dir: PathLike = "/content/local_ssd_cache",
+    run_mode: str = "full",
+    device: Optional[Union[str, torch.device]] = None,
+    amp: bool = True,
+) -> Dict[str, Any]:
+    """Stage 2B（唯一需 GPU 步骤，T4 15GB 仅需 ~3~8 分钟）：纯 GPU 批量推理 + 新颖度/帕累托优选。
+
+    零 VOID、零 GULP、零 pymatgen 依赖；读取 05a 预建好的图 LMDB 直接在 GPU 上批量前向打分。
+    """
+    cfg = (
+        load_yaml(screening_cfg)
+        if isinstance(screening_cfg, (str, Path))
+        else dict(screening_cfg)
+    )
+    s2 = cfg.get("stage2_void_hge", {})
+    batch_size = max(1, int(s2.get("inference_batch_size", 16)))
+
+    manifest = json.loads(Path(docking_manifest_json).read_text(encoding="utf-8"))
+    items = list(manifest.get("items", []))
+    zeolite_cifs = dict(manifest.get("zeolite_cifs", {}))
+
+    src_p = Path(stage1_table_path)
+    cand_df = pd.read_parquet(src_p) if src_p.suffix.lower() == ".parquet" else pd.read_csv(src_p)
+
+    local_lmdb = stage_lmdb_to_local_ssd(docked_graphs_lmdb_drive, local_ssd_cache_dir)
+    ds = SingleConformerLMDBDataset(local_lmdb, prefer_pyg=False)
+
+    dev, amp_enabled, amp_dtype, _ = resolve_device_and_amp(device=device, amp=amp, amp_dtype="auto")
+    model = model.to(dev)
+    model.eval()
+
+    try:
+        from tqdm.auto import tqdm
+    except Exception:  # pragma: no cover
+        tqdm = None
+
+    t_inf0 = time.perf_counter()
+    rows: List[Dict[str, Any]] = []
+    starts = list(range(0, len(items), batch_size))
+    it = tqdm(starts, total=len(starts), desc=f"Stage2B GPU 推理 (bs={batch_size})") if tqdm is not None and len(starts) > 5 else starts
+
+    try:
+        for start in it:
+            chunk_meta = items[start : start + batch_size]
+            chunk_sets = []
+            for rec in chunk_meta:
+                poses = [ds[int(idx)] for idx in rec["lmdb_indices"]]
+                chunk_sets.append(
+                    {
+                        "mol_id": rec["mol_id"],
+                        "smiles": rec["smiles"],
+                        "zeolite_code": rec["zeolite_code"],
+                        "cif_names": rec["cif_names"],
+                        "n_osda": float(rec.get("n_osda", poses[0].n_osda.item())),
+                        "n_si": float(rec.get("n_si", poses[0].n_si.item())),
+                        "poses": poses,
+                        "y_osda": 0.0,
+                        "y_si": 0.0,
+                        "pair_key": f"{rec['zeolite_code']}||{rec['smiles']}",
+                    }
+                )
+            batch = collate_multi_conformer_sets(chunk_sets).to(dev, non_blocking=(dev.type == "cuda"))
+            t0 = time.perf_counter()
+            with _autocast_ctx(dev, amp_enabled, amp_dtype):
+                out = model(batch, return_pose_details=True)
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            ms_per_pair = (time.perf_counter() - t0) * 1000.0 / max(len(chunk_sets), 1)
+
+            e_osda = out["y_osda"].detach().cpu().float().numpy()
+            e_si = out["y_si"].detach().cpu().float().numpy()
+            weights = out["weights"].detach().cpu().float().numpy() if "weights" in out else None
+
+            for i, item in enumerate(chunk_sets):
+                best_idx = int(np.argmax(weights[i, : len(item["poses"])])) if weights is not None else 0
+                best_name = item["cif_names"][best_idx]
+                rows.append(
+                    {
+                        "mol_id": item["mol_id"],
+                        "smiles": item["smiles"],
+                        "zeolite_code": item["zeolite_code"],
+                        "k_valid_poses": len(item["poses"]),
+                        "e_eff_osda": float(e_osda[i]),
+                        "e_eff_si": float(e_si[i]),
+                        "best_pose_cif": best_name,
+                        "all_pose_cifs": item["cif_names"],
+                        "hge_inference_ms": round(ms_per_pair, 3),
+                    }
+                )
+    finally:
+        ds.close()
+
+    t_infer = time.perf_counter() - t_inf0
+    scored_df = pd.DataFrame(rows)
+
+    ranked_df, gulp_tasks = select_pareto_top_candidates(
+        scored_df=scored_df,
+        stage1_df=cand_df,
+        known_osdb_smiles=known_osdb_smiles,
+        screening_cfg=cfg,
+        run_mode=run_mode,
+    )
+
+    top_save = int(s2.get("pareto_selection", {}).get("rank_top_k_save", 100))
+    ranked_top = ranked_df.head(top_save)
+    atomic_write_text(output_ranked_csv, ranked_top.to_csv(index=False))
+    atomic_save_json(
+        output_gulp_manifest_json,
+        {"tasks": gulp_tasks, "zeolite_cifs": zeolite_cifs},
+    )
+
+    if gulp_tasks and Path(all_poses_archive_tar).exists():
+        extract_selected_poses_from_archive(all_poses_archive_tar, gulp_tasks, output_top60_poses_tar)
+
+    summary = {
+        "run_mode": run_mode,
+        "num_candidates_docked": int(manifest.get("num_candidates_docked", len(cand_df))),
+        "num_docking_tasks_ok": int(manifest.get("num_docking_tasks_ok", len(items))),
+        "num_ranked_novel": int(len(ranked_df)),
+        "num_selected_for_gulp": int(len(gulp_tasks)),
+        "docking_elapsed_sec": float(manifest.get("docking_elapsed_sec", 0.0)),
+        "inference_elapsed_sec": round(t_infer, 3),
+        "ranked_csv": str(output_ranked_csv),
+        "gulp_manifest_json": str(output_gulp_manifest_json),
+        "top60_poses_tar": str(output_top60_poses_tar),
+    }
+    print(
+        f"[Stage2B-GPU] 推理完成 ({t_infer:.1f}s) | 新颖精排 {len(ranked_df):,} 条 -> "
+        f"优选 {len(gulp_tasks)} 个复合物进入 Stage 3 GULP 验证 (已归档 {Path(output_top60_poses_tar).name})"
+    )
+    return summary
 
 
 def run_stage2_screening(

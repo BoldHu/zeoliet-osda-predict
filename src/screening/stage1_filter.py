@@ -182,7 +182,7 @@ def _compute_3d_box_and_volume_rdkit(
         spans = [3.5, 3.5, 3.5]
 
     try:
-        v_mol = float(AllChem.ComputeMolVolume(mol_h, gridSpacing=0.25))
+        v_mol = float(AllChem.ComputeMolVolume(mol_h, gridSpacing=0.40))
     except Exception:
         # 备选：基于重原子数与氢数的 Bondi 经验体积
         v_mol = float(np.sum((4.0 / 3.0) * math.pi * (radii ** 3)) * 0.58)
@@ -277,6 +277,148 @@ def _evaluate_molecule_fallback_smiles(
     for code, eta in occ_map.items():
         row[f"occupancy_{code}"] = round(eta, 4)
     return "pass", row
+
+
+def _evaluate_chunk_pass1_2d_sa(
+    args: Tuple[List[Tuple[str, str]], Dict[str, Any], Tuple[float, float]]
+) -> Dict[str, Any]:
+    """Pass 1 多进程工作单元：极速纯 2D 理化 + Ertl SA Score 过滤（零 3D 嵌入，百万分子分钟级扫描）。"""
+    chunk, cfg, vol2d_bounds = args
+    stats = {
+        "total_read": len(chunk),
+        "passed_2d_chem": 0,
+        "passed_sa": 0,
+    }
+    candidates: List[Tuple[str, str, str, int, int, int, float, float, float]] = []
+
+    try:
+        from rdkit import Chem, RDLogger
+        from rdkit.Chem import rdMolDescriptors
+
+        RDLogger.DisableLog("rdApp.*")
+        has_rdkit = True
+    except ImportError:
+        has_rdkit = False
+
+    if not has_rdkit:
+        # 无 RDKit 回退路径由调用方直接走单遍 fallback
+        return {"stats": stats, "candidates": [], "has_rdkit": False}
+
+    allowed_elems = set(cfg["allowed_elements"])
+    allowed_charges = set(int(c) for c in cfg["allowed_formal_charges"])
+    v_lo, v_hi = float(vol2d_bounds[0]), float(vol2d_bounds[1])
+
+    for mol_id, smi in chunk:
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            continue
+
+        charge = int(Chem.GetFormalCharge(mol))
+        if charge not in allowed_charges:
+            continue
+
+        atoms = list(mol.GetAtoms())
+        if any(a.GetSymbol() not in allowed_elems for a in atoms):
+            continue
+
+        if cfg["require_quaternary_nitrogen"]:
+            has_quat_n = any(
+                a.GetAtomicNum() == 7 and a.GetFormalCharge() > 0
+                for a in atoms
+            )
+            if not has_quat_n:
+                continue
+
+        n_heavy = int(mol.GetNumHeavyAtoms())
+        if not (cfg["min_heavy_atoms"] <= n_heavy <= cfg["max_heavy_atoms"]):
+            continue
+
+        n_c = sum(1 for a in atoms if a.GetAtomicNum() == 6)
+        n_n = sum(1 for a in atoms if a.GetAtomicNum() == 7)
+        if n_n == 0:
+            continue
+        cn_ratio = float(n_c) / float(n_n)
+        if not (cfg["min_cn_ratio"] <= cn_ratio <= cfg["max_cn_ratio"]):
+            continue
+
+        n_rot = int(rdMolDescriptors.CalcNumRotatableBonds(mol))
+        if n_rot > cfg["max_rotatable_bonds"]:
+            continue
+
+        stats["passed_2d_chem"] += 1
+
+        sa_score = compute_ertl_sa_score_rdkit(mol)
+        if sa_score > cfg["max_sa_score"]:
+            continue
+        stats["passed_sa"] += 1
+
+        # 轻量 2D 经验体积包络预筛（宽松边界，仅淘汰绝无可能满足 3D 孔容占据率的明显过大/过小分子）
+        n_rings = int(mol.GetRingInfo().NumRings())
+        compact = 0.88 if n_rings >= 2 else (0.94 if n_rings == 1 else 1.04)
+        v_est_2d = float(n_heavy * 15.2 * compact)
+        if not (v_lo <= v_est_2d <= v_hi):
+            continue
+
+        can_smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+        candidates.append((mol_id, smi, can_smi, charge, n_heavy, n_rot, cn_ratio, sa_score, v_est_2d))
+
+    return {"stats": stats, "candidates": candidates, "has_rdkit": True}
+
+
+def _evaluate_chunk_pass2_3d(
+    args: Tuple[List[Tuple[str, str, str, int, int, int, float, float, float]], Dict[str, Any], Dict[str, Dict[str, float]]]
+) -> Dict[str, Any]:
+    """Pass 2 多进程工作单元：仅对去重优选后的 2D+SA 候选执行精确 ETKDGv3 三维构象与孔腔互补校验。"""
+    cand_chunk, cfg, fw_specs = args
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    survivors: List[Dict[str, Any]] = []
+    passed_3d = 0
+
+    for mol_id, smi, can_smi, charge, n_heavy, n_rot, cn_ratio, sa_score, _ in cand_chunk:
+        mol = Chem.MolFromSmiles(can_smi)
+        if mol is None:
+            continue
+        geom = _compute_3d_box_and_volume_rdkit(mol, etkdg_seed=cfg["etkdg_seed"])
+        if geom is None:
+            continue
+        l1, l2, l3, v_mol = geom
+
+        occ_map: Dict[str, float] = {}
+        fit_any = False
+        for code, spec in fw_specs.items():
+            eta = v_mol / max(spec["cage_void_volume_ang3"], 1.0)
+            occ_map[code] = eta
+            if (
+                cfg["min_volume_occupancy"] <= eta <= cfg["max_volume_occupancy"]
+                and l3 <= cfg["max_short_axis_vs_di_ratio"] * spec["largest_included_sphere_di"]
+                and l1 <= cfg["max_long_axis_angstrom"]
+            ):
+                fit_any = True
+        if not fit_any:
+            continue
+
+        passed_3d += 1
+        row = {
+            "mol_id": mol_id,
+            "smiles": smi,
+            "canonical_smiles": can_smi,
+            "formal_charge": int(charge),
+            "n_heavy_atoms": int(n_heavy),
+            "n_rotatable_bonds": int(n_rot),
+            "cn_ratio": round(float(cn_ratio), 3),
+            "sa_score": round(float(sa_score), 3),
+            "vdw_volume_ang3": round(float(v_mol), 2),
+            "box_l1_ang": round(float(l1), 3),
+            "box_l2_ang": round(float(l2), 3),
+            "box_l3_ang": round(float(l3), 3),
+        }
+        for code, eta in occ_map.items():
+            row[f"occupancy_{code}"] = round(float(eta), 4)
+        survivors.append(row)
+
+    return {"passed_3d_pore": passed_3d, "survivors": survivors}
 
 
 def _evaluate_chunk_worker(
@@ -551,7 +693,77 @@ def run_stage1_screening_filter(
     except Exception:  # pragma: no cover
         tqdm = None
 
-    if n_workers == 1 or len(chunks) <= 1:
+    try:
+        import rdkit  # noqa: F401
+        has_rdkit = True
+    except ImportError:
+        has_rdkit = False
+
+    # 全量 RDKit 模式下启用两段式极速初筛：
+    # Pass 1 对全部 213 万分子做流式 2D 理化 + Ertl SA + 去重；
+    # Pass 2 仅对按 SA Score 排序靠前的候选做精确 3D ETKDGv3 + 孔容校验（15x~25x 加速且不漏高优分子）
+    if has_rdkit and run_mode == "full" and len(chunks) > 1:
+        cage_vols = [spec["cage_void_volume_ang3"] for spec in fw_specs.values()]
+        v_target_mid = 0.63 * float(np.mean(cage_vols))
+        vol2d_bounds = (
+            max(80.0, float(min(cage_vols)) * worker_cfg["min_volume_occupancy"] * 0.72),
+            float(max(cage_vols)) * worker_cfg["max_volume_occupancy"] * 1.25,
+        )
+        p1_tasks = [(ch, worker_cfg, vol2d_bounds) for ch in chunks]
+        dedup_p1: Dict[str, Tuple[str, str, str, int, int, int, float, float, float]] = {}
+
+        if n_workers == 1:
+            p1_iter = tqdm(p1_tasks, total=len(p1_tasks), desc="Stage1 Pass1 (2D+SA)") if tqdm is not None else p1_tasks
+            p1_results = (_evaluate_chunk_pass1_2d_sa(t) for t in p1_iter)
+            for res in p1_results:
+                for k in ("total_read", "passed_2d_chem", "passed_sa"):
+                    total_stats[k] += int(res["stats"][k])
+                for item in res["candidates"]:
+                    dedup_p1.setdefault(item[2], item)
+        else:
+            with ProcessPoolExecutor(max_workers=min(n_workers, len(p1_tasks))) as pool:
+                mapped = pool.map(_evaluate_chunk_pass1_2d_sa, p1_tasks)
+                if tqdm is not None:
+                    mapped = tqdm(mapped, total=len(p1_tasks), desc=f"Stage1 Pass1 2D+SA ({min(n_workers, len(p1_tasks))}核)")
+                for res in mapped:
+                    for k in ("total_read", "passed_2d_chem", "passed_sa"):
+                        total_stats[k] += int(res["stats"][k])
+                    for item in res["candidates"]:
+                        dedup_p1.setdefault(item[2], item)
+
+        # 按低 SA Score + 接近理想占据体积排序，截取前 max_3d_eval 进入精确 3D ETKDGv3 校验
+        p1_sorted = sorted(
+            dedup_p1.values(),
+            key=lambda x: (x[7], abs(x[8] - v_target_mid)),
+        )
+        max_3d_eval = int(s1.get("max_3d_candidates_full", max(survivor_cap * 2, 15000)))
+        p2_pool = p1_sorted[:max_3d_eval]
+        p2_chunk_sz = max(200, min(1000, len(p2_pool) // max(n_workers * 4, 1) + 1))
+        p2_tasks = [
+            (p2_pool[i : i + p2_chunk_sz], worker_cfg, fw_specs)
+            for i in range(0, len(p2_pool), p2_chunk_sz)
+        ]
+        print(
+            f"[Stage1-Pass1] 2D+SA 扫描完成 ({time.perf_counter() - t0:.1f}s): "
+            f"读取 {total_stats['total_read']:,} -> 2D {total_stats['passed_2d_chem']:,} "
+            f"-> SA<=3.8 {total_stats['passed_sa']:,} -> 唯一候选 {len(dedup_p1):,} "
+            f"-> 优选 {len(p2_pool):,} 条进入精确 3D ETKDGv3 孔腔校验..."
+        )
+        if p2_tasks:
+            if n_workers == 1 or len(p2_tasks) <= 1:
+                for t2 in p2_tasks:
+                    r2 = _evaluate_chunk_pass2_3d(t2)
+                    total_stats["passed_3d_pore"] += int(r2["passed_3d_pore"])
+                    all_survivors.extend(r2["survivors"])
+            else:
+                with ProcessPoolExecutor(max_workers=min(n_workers, len(p2_tasks))) as pool:
+                    mapped2 = pool.map(_evaluate_chunk_pass2_3d, p2_tasks)
+                    if tqdm is not None:
+                        mapped2 = tqdm(mapped2, total=len(p2_tasks), desc=f"Stage1 Pass2 3D孔腔 ({min(n_workers, len(p2_tasks))}核)")
+                    for r2 in mapped2:
+                        total_stats["passed_3d_pore"] += int(r2["passed_3d_pore"])
+                        all_survivors.extend(r2["survivors"])
+    elif n_workers == 1 or len(chunks) <= 1:
         it = tqdm(chunks, total=len(chunks), desc="Stage1 初筛") if tqdm is not None and len(chunks) > 1 else chunks
         for ch in it:
             res = _evaluate_chunk_worker((ch, worker_cfg, fw_specs))

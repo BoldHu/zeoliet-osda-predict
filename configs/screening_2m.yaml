@@ -66,12 +66,12 @@ stage1_filter:
 # 第二阶：VOID 隔离多构象对接 + HGE-Former 系综精排 + 新颖度与相竞争选择性筛选
 stage2_void_hge:
   smoke_max_candidates: 12
-  full_max_candidates: 25000
+  full_max_candidates: 3000
   k_poses_smoke: 5
   k_poses_full: 8
-  void_num_workers: 4
+  void_num_workers: -1
   void_per_molecule_timeout_sec: 120
-  inference_batch_size: 64
+  inference_batch_size: 16
   # 结构新颖度约束（相对 OSDB 全部已知 OSDA 的 ECFP4 最大 Tanimoto 相似度）
   ecfp_radius: 2
   ecfp_nbits: 2048
@@ -99,7 +99,7 @@ stage3_gulp:
   opt_keywords: ["opti", "conp"]
   max_opt_cycles: 500
   task_timeout_sec: 240
-  num_workers: 4
+  num_workers: -1
   smoke_max_complexes: 2
   # 力场结合能合理范围警戒阈值（kJ/mol OSDA）
   sanity_energy_range_osda: [-350.0, 50.0]
