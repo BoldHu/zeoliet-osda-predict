@@ -41,25 +41,83 @@ from src.data.mic_graph_builder import (
 )
 
 EV_TO_KJ_MOL = 96.48533212
+GIN_SCHEMA_VERSION = "dreiding_v2_species"
 
-# GULP 6.2 dreiding.lib 对应标准原子类型标签
-DREIDING_SPECIES_MAP: Dict[int, str] = {
-    1: "H_",
-    5: "B_3",
-    6: "C_3",
-    7: "N_3",
-    8: "O_3",
-    9: "F_",
-    13: "Al3",
-    14: "Si3",
-    15: "P_3",
-    16: "S_3",
-    17: "Cl",
-    22: "Ti",
-    32: "Ge3",
-    35: "Br",
-    53: "I_",
+# GULP 6.2 官方规范（参见 Examples/example50.gin 与 Manual Species/libraries 节）：
+# 1. frac/cartesian 坐标块中必须使用不含下划线的干净原子标签（如 Si1/O1/C1/C2/N1/H1）；
+# 2. 在 library dreiding 前显式输出 `species` 映射块（如 `C1 core C_3`、`O1 core O_3`），
+#    否则含下划线的 Dreiding 类型（C_3/N_3/O_3/H_ 等）会被 GULP 6.2 忽略导致势能归零！
+DREIDING_LABEL_TO_LIB: Dict[str, str] = {
+    "H1": "H_",
+    "B1": "B_3",
+    "B2": "B_2",
+    "C1": "C_3",
+    "C2": "C_R",
+    "C3": "C_2",
+    "C4": "C_1",
+    "N1": "N_3",
+    "N2": "N_R",
+    "N3": "N_2",
+    "N4": "N_1",
+    "O1": "O_3",
+    "O2": "O_2",
+    "O3": "O_R",
+    "O4": "O_1",
+    "F1": "F_",
+    "Al1": "Al3",
+    "Si1": "Si3",
+    "P1": "P_3",
+    "S1": "S_3",
+    "Cl1": "Cl",
+    "Ti1": "Ti",
+    "Ge1": "Ge3",
+    "Br1": "Br",
+    "I1": "I_",
 }
+
+DEFAULT_LABEL_BY_Z: Dict[int, str] = {
+    1: "H1",
+    5: "B1",
+    6: "C1",
+    7: "N1",
+    8: "O1",
+    9: "F1",
+    13: "Al1",
+    14: "Si1",
+    15: "P1",
+    16: "S1",
+    17: "Cl1",
+    22: "Ti1",
+    32: "Ge1",
+    35: "Br1",
+    53: "I1",
+}
+
+# 与 GULP 6.2 Libraries/dreiding.lib (L195-L222) 严格一致的共价半径 (Å)
+DREIDING_COVA_RADII: Dict[int, float] = {
+    1: 0.420,
+    5: 0.800,
+    6: 0.770,
+    7: 0.702,
+    8: 0.800,
+    9: 0.611,
+    13: 1.047,
+    14: 0.937,
+    15: 0.890,
+    16: 1.040,
+    17: 0.997,
+    22: 1.000,
+    32: 1.210,
+    35: 1.167,
+    53: 1.360,
+}
+
+# 兼容旧版调用方的默认元素 -> Dreiding 库符号映射
+DREIDING_SPECIES_MAP: Dict[int, str] = {
+    z_num: DREIDING_LABEL_TO_LIB[lbl] for z_num, lbl in DEFAULT_LABEL_BY_Z.items()
+}
+
+FRAMEWORK_T_ATOMS = frozenset({5, 13, 14, 15, 22, 32})
 
 Z_TO_SYMBOL: Dict[int, str] = {
     1: "H", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F",
@@ -136,6 +194,131 @@ def _cell_params(cell: np.ndarray) -> Tuple[float, float, float, float, float, f
     return a, b, c, alpha, beta, gamma
 
 
+def _find_conjugated_ring_atoms(
+    adj_heavy: List[List[int]],
+    is_sp2_candidate: np.ndarray,
+) -> np.ndarray:
+    """识别处于 5 元或 6 元全共轭环（苯环、吡啶鎓环、咪唑鎓环等）内的客体原子。"""
+    n = len(adj_heavy)
+    in_conj_ring = np.zeros(n, dtype=bool)
+    for start in range(n):
+        if not is_sp2_candidate[start] or in_conj_ring[start]:
+            continue
+        # 有界深度优先搜索，查找经过 start 且所有顶点均满足 is_sp2_candidate 的 5/6 元简单环
+        stack: List[Tuple[int, List[int]]] = [(start, [start])]
+        found = False
+        while stack and not found:
+            curr, path = stack.pop()
+            depth = len(path)
+            for nb in adj_heavy[curr]:
+                if not is_sp2_candidate[nb]:
+                    continue
+                if nb == start and depth in (5, 6):
+                    for idx in path:
+                        in_conj_ring[idx] = True
+                    found = True
+                    break
+                if depth < 6 and nb not in path:
+                    stack.append((nb, path + [nb]))
+    return in_conj_ring
+
+
+def _assign_guest_dreiding_labels(
+    z_guest: np.ndarray,
+    dist_guest: np.ndarray,
+) -> List[str]:
+    """仅依据客体分子内部共价连通性分配 Dreiding 标签（确保复合物与气相 OSDA 类型 100% 一致）。"""
+    m = int(len(z_guest))
+    if m == 0:
+        return []
+
+    radii = np.array([DREIDING_COVA_RADII.get(int(zi), 0.77) for zi in z_guest], dtype=np.float64)
+    cutoff = 1.15 * (radii[:, None] + radii[None, :])
+    bonded = (dist_guest > 0.4) & (dist_guest <= cutoff)
+    np.fill_diagonal(bonded, False)
+    deg = bonded.sum(axis=1).astype(np.int32)
+
+    heavy_mask = z_guest != 1
+    adj_heavy: List[List[int]] = [[] for _ in range(m)]
+    for i in range(m):
+        if not heavy_mask[i]:
+            continue
+        nbs = np.flatnonzero(bonded[i] & heavy_mask)
+        adj_heavy[i] = [int(j) for j in nbs]
+
+    is_sp2_cand = np.array(
+        [(int(z_guest[i]) in (6, 7, 8)) and (0 < int(deg[i]) <= 3) for i in range(m)],
+        dtype=bool,
+    )
+    in_conj_ring = _find_conjugated_ring_atoms(adj_heavy, is_sp2_cand)
+
+    labels: List[str] = []
+    for i in range(m):
+        zi = int(z_guest[i])
+        di = int(deg[i])
+        if zi == 6:
+            if di >= 4 or di == 0:
+                labels.append("C1")  # C_3 (sp3)
+            elif di == 3:
+                labels.append("C2" if in_conj_ring[i] else "C3")  # C_R (芳香) / C_2 (烯烃)
+            else:
+                labels.append("C4")  # C_1 (sp)
+        elif zi == 7:
+            if di >= 4 or di == 0:
+                labels.append("N1")  # N_3 (季铵 / sp3)
+            elif di == 3:
+                labels.append("N2" if in_conj_ring[i] else "N1")  # N_R (吡啶鎓) / N_3 (叔胺)
+            elif di == 2:
+                labels.append("N2" if in_conj_ring[i] else "N3")  # N_R / N_2 (亚胺)
+            else:
+                labels.append("N4")  # N_1 (腈)
+        elif zi == 8:
+            if di == 1:
+                labels.append("O2")  # O_2 (羰基)
+            elif di >= 2 and in_conj_ring[i]:
+                labels.append("O3")  # O_R (呋喃等共轭氧)
+            else:
+                labels.append("O1")  # O_3 (醚/羟基氧)
+        elif zi == 5:
+            labels.append("B2" if di == 3 else "B1")
+        else:
+            labels.append(DEFAULT_LABEL_BY_Z.get(zi, "C1"))
+    return labels
+
+
+def _assign_structure_dreiding_labels(
+    z: np.ndarray,
+    pos: np.ndarray,
+    cell: Optional[np.ndarray],
+) -> List[str]:
+    """为周期复合物、纯硅空骨架或气相孤立 OSDA 分配无下划线 GULP 原子标签。"""
+    n = int(len(z))
+    if n == 0:
+        return []
+
+    if cell is not None:
+        dist, _ = compute_mic_distances(pos, cell, image_range=1)
+        has_framework_t = any(int(zi) in FRAMEWORK_T_ATOMS for zi in z)
+        if has_framework_t:
+            seg = segment_host_guest(z, dist)
+            labels = [DEFAULT_LABEL_BY_Z.get(int(zi), "C1") for zi in z]
+            for comp in seg["guest_components"]:
+                if len(comp) == 0:
+                    continue
+                comp_idx = np.asarray(comp, dtype=np.int64)
+                comp_labels = _assign_guest_dreiding_labels(
+                    z[comp_idx], dist[np.ix_(comp_idx, comp_idx)]
+                )
+                for local_k, atom_idx in enumerate(comp):
+                    labels[int(atom_idx)] = comp_labels[local_k]
+            return labels
+        return _assign_guest_dreiding_labels(z, dist)
+
+    diff = pos[:, None, :] - pos[None, :, :]
+    dist = np.linalg.norm(diff, axis=-1)
+    return _assign_guest_dreiding_labels(z, dist)
+
+
 def generate_dreiding_gin(
     z: np.ndarray,
     pos: np.ndarray,
@@ -145,23 +328,24 @@ def generate_dreiding_gin(
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
     output_cif_name: Optional[str] = None,
+    switch_to_bfgs_gnorm: Optional[float] = None,
 ) -> str:
     """生成标准 GULP 6.2 Dreiding 力场结构弛豫输入文件 (.gin)。
 
-    注意：
-    1. GULP 6.2 的 dreiding.lib 内置键连排除机制，严禁同时使用 qeq（会触发 Coulomb subtraction 冲突）；
-    2. 对无限三维周期分子筛骨架不可强加 molmec（会导致 GULP 将整块周期骨架当作单分子展开并触发
-       Bond length in molecule has exceeded tolerance），直接由 library dreiding 管理键连与非键项。
+    严格遵循 GULP 6.2 官方规范（Examples/example50.gin）：
+    1. `frac` 坐标块使用不含下划线的原子标签（Si1/O1/C1/C2/N1/H1 等），并在 `library dreiding`
+       前显式声明 `species` 映射块将每个标签绑定至 dreiding.lib 符号（Si3/O_3/C_3/C_R/N_3/H_ 等），
+       彻底根除带下划线符号被跳过导致的 0 势能问题；
+    2. 复合物与气相 OSDA 的客体原子均严格按分子内共价连接分型，确保气相与吸附态力场类型 100% 一致；
+    3. dreiding 模式下禁用 qeq（默认 noelectrostatics），由 dreiding.lib 内置 molmec 管理键连与非键项。
     """
     is_periodic = cell is not None
     kw = [str(k).lower() for k in opt_keywords]
     if is_periodic:
-        # 周期骨架严禁强行注入 molmec，防止无限共价骨架跨边界被误判为断键分子
         kw = [k for k in kw if k != "molmec"]
     else:
-        # 气相孤立 OSDA 置于 40x40x40 Å 定容真空超胞中按标准 cell+frac 弛豫：
-        # 周期镜像间距 > 30 Å >> Dreiding 截断半径，物理上与无限真空严格等价，
-        # 且完全规避 GULP 6.2 非周期 cartesian 输入块解析报错
+        # 气相孤立 OSDA 置于 >=40 Å 定容真空超胞中按标准 cell+frac 弛豫：
+        # 周期镜像间距 >= 28 Å >> Dreiding 12.5 Å 截断半径，物理上与无限真空严格等价
         kw = [k for k in kw if k not in ("conp", "conv", "prop", "molmec")]
         kw.append("conv")
     if not kw:
@@ -182,13 +366,21 @@ def generate_dreiding_gin(
     if cm and cm not in kw:
         kw.append(cm)
 
+    atom_labels = _assign_structure_dreiding_labels(z, pos, cell)
+
     lines: List[str] = [
         " ".join(kw),
         f"maxcyc {int(max_cycles)}",
-        "title",
-        "ZeoHGE GULP 6.2 Dreiding Relaxation",
-        "end",
     ]
+    if switch_to_bfgs_gnorm is not None and ("conj" in kw or "conjugate" in kw):
+        lines.append(f"switch_minimiser bfgs gnorm {float(switch_to_bfgs_gnorm):.4f}")
+    lines.extend(
+        [
+            "title",
+            "ZeoHGE GULP 6.2 Dreiding Relaxation",
+            "end",
+        ]
+    )
 
     if is_periodic and cell is not None:
         a, b, c, alpha, beta, gamma = _cell_params(cell)
@@ -197,9 +389,8 @@ def generate_dreiding_gin(
         lines.append("cell")
         lines.append(f"{a:.6f} {b:.6f} {c:.6f} {alpha:.4f} {beta:.4f} {gamma:.4f}")
         lines.append("frac")
-        for zi, fc in zip(z, frac):
-            sp = DREIDING_SPECIES_MAP.get(int(zi), Z_TO_SYMBOL.get(int(zi), "C_3"))
-            lines.append(f"{sp:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
+        for lbl, fc in zip(atom_labels, frac):
+            lines.append(f"{lbl:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
     else:
         centered = pos - pos.mean(axis=0, keepdims=True)
         # 动态确保真空盒边长 >= 40 Å 且至少比分子跨度大 28 Å
@@ -209,11 +400,20 @@ def generate_dreiding_gin(
         lines.append("cell")
         lines.append(f"{box_l:.6f} {box_l:.6f} {box_l:.6f} 90.0000 90.0000 90.0000")
         lines.append("frac")
-        for zi, fc in zip(z, frac):
-            sp = DREIDING_SPECIES_MAP.get(int(zi), Z_TO_SYMBOL.get(int(zi), "C_3"))
-            lines.append(f"{sp:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
+        for lbl, fc in zip(atom_labels, frac):
+            lines.append(f"{lbl:<4s} core {fc[0]:.6f} {fc[1]:.6f} {fc[2]:.6f}")
 
-    lib_stem = force_field_lib.replace(".lib", "")
+    # 显式输出 GULP 6.2 species -> Dreiding 库符号映射块（仅包含当前体系实际出现的原子标签）
+    seen_labels: List[str] = []
+    for lbl in atom_labels:
+        if lbl not in seen_labels:
+            seen_labels.append(lbl)
+    if is_dreiding and seen_labels:
+        lines.append("species")
+        for lbl in seen_labels:
+            lib_sym = DREIDING_LABEL_TO_LIB.get(lbl, "C_3")
+            lines.append(f"{lbl:<4s} core {lib_sym}")
+
     lines.append(f"library {lib_stem}")
     if output_cif_name and is_periodic:
         lines.append(f"output cif {output_cif_name}")
@@ -277,22 +477,32 @@ def run_native_gulp_relaxation(
     if gulp_lib is not None:
         env["GULP_LIB"] = str(gulp_lib)
 
-    # 三级渐进稳健策略：conp -> conv -> conv+fix（锁定初始键连防止三维骨架误报断键）
-    kw_attempts: List[Sequence[str]] = [tuple(opt_keywords)]
-    if cell is not None:
-        if any(str(k).lower() == "conp" for k in opt_keywords):
-            conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in opt_keywords)
-            kw_attempts.append(conv_kw)
-            kw_attempts.append(conv_kw + ("fix",))
-        else:
-            kw_attempts.append(tuple(opt_keywords) + ("fix",))
-    else:
-        kw_attempts.append(tuple(opt_keywords) + ("fix",))
+    # 渐进稳健优化策略（严禁使用冻结坐标的 fix）：
+    # 1. 先用共轭梯度 (conj) 温和消除未弛豫初始构象的局部近接触冲突，待 gnorm<0.5 自动切换 BFGS 精确收敛；
+    # 2. 若仍未收敛或异常，尝试纯共轭梯度 (conj) 与直接 BFGS；
+    # 3. 周期体系最后才回退至定容共轭梯度 (conv + conj)。
+    base_kw = tuple(k for k in opt_keywords if str(k).lower() not in ("fix", "conj", "conjugate"))
+    if not base_kw:
+        base_kw = ("opti", "conp") if cell is not None else ("opti", "conv")
+
+    attempt_specs: List[Tuple[Sequence[str], Optional[float]]] = [
+        (base_kw + ("conj",), 0.5),
+        (base_kw + ("conj",), None),
+        (base_kw, None),
+    ]
+    if cell is not None and any(str(k).lower() == "conp" for k in base_kw):
+        conv_kw = tuple("conv" if str(k).lower() == "conp" else k for k in base_kw)
+        attempt_specs.append((conv_kw + ("conj",), None))
 
     t0 = time.perf_counter()
     last_diag = "unknown_error"
-    for attempt_kw in kw_attempts:
-        rem = max(0.5, float(timeout_sec) - (time.perf_counter() - t0))
+    best_unconverged: Optional[Dict[str, Any]] = None
+
+    for attempt_idx, (attempt_kw, switch_gnorm) in enumerate(attempt_specs):
+        rem = float(timeout_sec) - (time.perf_counter() - t0)
+        if attempt_idx > 0 and best_unconverged is not None and rem < 15.0:
+            break
+        rem = max(0.5, rem)
         gin_text = generate_dreiding_gin(
             z=z,
             pos=pos,
@@ -302,6 +512,7 @@ def run_native_gulp_relaxation(
             force_field_lib=force_field_lib,
             max_cycles=max_cycles,
             output_cif_name=cif_name,
+            switch_to_bfgs_gnorm=switch_gnorm,
         )
         gin_path.write_text(gin_text, encoding="utf-8")
 
@@ -319,6 +530,9 @@ def run_native_gulp_relaxation(
             got_path.write_text(got_text, encoding="utf-8")
             elapsed = time.perf_counter() - t0
         except subprocess.TimeoutExpired:
+            if best_unconverged is not None:
+                best_unconverged["elapsed_sec"] = round(time.perf_counter() - t0, 3)
+                return best_unconverged
             return {
                 "status": "timeout",
                 "energy_kj": math.nan,
@@ -342,7 +556,7 @@ def run_native_gulp_relaxation(
             relaxed_cif_path = ""
             if cif_name and (work_dir / cif_name).exists():
                 relaxed_cif_path = str((work_dir / cif_name).resolve())
-            return {
+            cand_res = {
                 "status": "ok",
                 "energy_kj": float(energy_kj),
                 "converged": bool(converged),
@@ -350,7 +564,15 @@ def run_native_gulp_relaxation(
                 "relaxed_cif": relaxed_cif_path,
                 "error": "" if converged else diag,
             }
+            if converged:
+                return cand_res
+            if best_unconverged is None or float(energy_kj) < float(best_unconverged["energy_kj"]):
+                best_unconverged = cand_res
         last_diag = diag
+
+    if best_unconverged is not None:
+        best_unconverged["elapsed_sec"] = round(time.perf_counter() - t0, 3)
+        return best_unconverged
 
     return {
         "status": "failed",
@@ -412,6 +634,52 @@ def _try_run_with_gulpy(
             os.environ["GULP_LIB"] = env_backup
 
 
+def _unwrap_component_fractional(
+    frac_comp: np.ndarray,
+    cell: np.ndarray,
+) -> np.ndarray:
+    """基于 Prim 最小生成树（支持六方/斜方非正交晶胞 27 镜像搜索）连续展开单个跨周期客体分子。"""
+    m = int(frac_comp.shape[0])
+    if m <= 1:
+        return frac_comp @ cell
+
+    shifts = np.array(
+        [[ix, iy, iz] for ix in (-1, 0, 1) for iy in (-1, 0, 1) for iz in (-1, 0, 1)],
+        dtype=np.float64,
+    )
+    unwrapped = np.zeros_like(frac_comp, dtype=np.float64)
+    visited = np.zeros(m, dtype=bool)
+    visited[0] = True
+    unwrapped[0] = frac_comp[0]
+
+    for _ in range(m - 1):
+        vis_idx = np.flatnonzero(visited)
+        rem_idx = np.flatnonzero(~visited)
+        best_d2 = math.inf
+        best_v = 0
+        best_r = 0
+        best_df = np.zeros(3, dtype=np.float64)
+        for v in vis_idx:
+            df0 = frac_comp[rem_idx] - frac_comp[v]
+            df0 -= np.round(df0)
+            # 对所有 27 个整数格矢评估真实欧氏平方距离（兼容 CHA 120° 六方单胞）
+            cand_df = df0[:, None, :] + shifts[None, :, :]  # [R, 27, 3]
+            cand_cart = cand_df @ cell  # [R, 27, 3]
+            cand_d2 = np.einsum("ijk,ijk->ij", cand_cart, cand_cart)  # [R, 27]
+            best_s = np.argmin(cand_d2, axis=1)
+            min_d2 = cand_d2[np.arange(len(rem_idx)), best_s]
+            k = int(np.argmin(min_d2))
+            if float(min_d2[k]) < best_d2:
+                best_d2 = float(min_d2[k])
+                best_v = int(v)
+                best_r = int(rem_idx[k])
+                best_df = cand_df[k, best_s[k]]
+        unwrapped[best_r] = unwrapped[best_v] + best_df
+        visited[best_r] = True
+
+    return unwrapped @ cell
+
+
 def _extract_single_guest_coords(
     z: np.ndarray, pos: np.ndarray, cell: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, int, int]:
@@ -426,14 +694,11 @@ def _extract_single_guest_coords(
     if not valid_comps:
         raise ValueError("复合物结构中未检测到有效客体分子原子。")
 
-    # 取首个完整客体分子并展开跨周期坐标供气相孤立弛豫
+    # 取首个完整客体分子并通过 Prim MST 连续展开跨周期坐标，彻底避免大分子被撕裂为多片段
     comp = valid_comps[0]
     inv_cell = np.linalg.inv(cell)
     frac = (pos[comp] @ inv_cell) % 1.0
-    # 相对锚点原子展开分数位移
-    df = frac - frac[0:1]
-    df -= np.round(df)
-    unwrapped = (frac[0:1] + df) @ cell
+    unwrapped = _unwrap_component_fractional(frac, cell)
     return z[comp], unwrapped, n_osda, n_si
 
 
@@ -579,11 +844,22 @@ def compute_or_load_empty_zeolite_energies(
     force_field_lib: str = "dreiding",
     max_cycles: int = 500,
 ) -> Dict[str, float]:
-    """计算并缓存纯硅空分子筛骨架弛豫能量 E_zeolite（每个拓扑仅需算一次）。"""
+    """计算并缓存纯硅空分子筛骨架弛豫能量 E_zeolite（每个拓扑仅需算一次，带版本校验防旧缓存污染）。"""
     cached: Dict[str, float] = {}
     if cache_json_path.exists():
         try:
-            cached = {k.upper(): float(v) for k, v in json.loads(cache_json_path.read_text(encoding="utf-8")).items()}
+            raw = json.loads(cache_json_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("_gin_version") == GIN_SCHEMA_VERSION:
+                cached = {
+                    k.upper(): float(v)
+                    for k, v in raw.items()
+                    if not k.startswith("_") and math.isfinite(float(v))
+                }
+            else:
+                print(
+                    f"[run_gulp_worker] 检测到旧版空骨架缓存 ({cache_json_path})，"
+                    f"将按 {GIN_SCHEMA_VERSION} 协议自动重算空分子筛参考能量。"
+                )
         except Exception:
             cached = {}
 
@@ -618,8 +894,10 @@ def compute_or_load_empty_zeolite_energies(
 
     if updated:
         cache_json_path.parent.mkdir(parents=True, exist_ok=True)
+        payload: Dict[str, Any] = {"_gin_version": GIN_SCHEMA_VERSION}
+        payload.update(cached)
         tmp = cache_json_path.parent / f".{cache_json_path.name}.tmp.{os.getpid()}"
-        tmp.write_text(json.dumps(cached, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, cache_json_path)
     return cached
 
@@ -768,6 +1046,7 @@ def main() -> None:
     parser.add_argument("--gulp-lib", default=None, type=str, help="可选：显式指定 Libraries/ 路径")
     parser.add_argument("--timeout", default=240, type=int, help="单任务硬超时秒数（默认 240s）")
     parser.add_argument("--workers", default=4, type=int, help="并发 GULP 子进程数")
+    parser.add_argument("--max-cycles", default=500, type=int, help="单次优化最大迭代步数（默认 500）")
     parser.add_argument("--no-resume", action="store_true", help="忽略已有 CSV 从零重新计算")
     args = parser.parse_args()
 
@@ -780,6 +1059,7 @@ def main() -> None:
         timeout_sec=args.timeout,
         num_workers=args.workers,
         resume=not args.no_resume,
+        max_cycles=args.max_cycles,
     )
 
 

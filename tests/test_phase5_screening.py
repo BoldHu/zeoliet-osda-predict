@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.run_gulp_worker import (
     EV_TO_KJ_MOL,
+    _extract_single_guest_coords,
     generate_dreiding_gin,
     parse_gulp_got_energy,
     run_gulp_batch,
@@ -73,7 +74,63 @@ def test_gulp_gin_and_got_parser() -> None:
     pos = np.array([[1.0, 1.0, 1.0], [2.61, 1.0, 1.0], [1.0, 2.61, 1.0]], dtype=np.float64)
     cell = np.diag([10.0, 10.0, 10.0])
     gin = generate_dreiding_gin(z, pos, cell, output_cif_name="out.cif")
-    assert "library dreiding" in gin and "Si3" in gin and "O_3" in gin and "output cif out.cif" in gin
+    assert "library dreiding" in gin and "species" in gin
+    assert "Si1  core Si3" in gin and "O1   core O_3" in gin and "output cif out.cif" in gin
+    # 严格校验 frac 块内标签不含下划线（GULP 6.2 规范）
+    in_frac = False
+    frac_labels = []
+    for ln in gin.splitlines():
+        s = ln.strip()
+        if s == "frac":
+            in_frac = True
+            continue
+        if in_frac:
+            if s == "species" or s.startswith("library"):
+                break
+            frac_labels.append(s.split()[0])
+    assert frac_labels and all("_" not in lbl for lbl in frac_labels), f"frac 标签违规含下划线: {frac_labels}"
+
+    # 验证苯环 + 季铵盐跨六方晶胞 (>0.5 晶胞长度) 的 Prim MST 展开与复合物/气相物种类型 100% 一致
+    cell_hex = np.array(
+        [[13.675, 0.0, 0.0], [-6.8375, 11.8429, 0.0], [0.0, 0.0, 14.767]],
+        dtype=np.float64,
+    )
+    # 构造 1 个简单骨架 (SiO2) + 1 个沿 x 方向跨越 9.2 Å (> 0.5*13.675) 的直链+苯环模拟客体
+    # 苯环 6 个 C (半径 1.39 Å) + 1 个 sp3 C 尾链跨越周期边界
+    angles = np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)
+    ring_c = np.stack([1.39 * np.cos(angles), 1.39 * np.sin(angles), np.zeros(6)], axis=1) + np.array([1.0, 6.0, 7.0])
+    ring_h = np.stack([2.47 * np.cos(angles), 2.47 * np.sin(angles), np.zeros(6)], axis=1) + np.array([1.0, 6.0, 7.0])
+    # 替换第 0 个 H 为长烷基链（总长 > 7.5 Å 跨过 x=0 边界）
+    chain_pts = np.array(
+        [
+            ring_c[0] + np.array([1.50, 0.0, 0.0]),
+            ring_c[0] + np.array([2.95, 0.5, 0.0]),
+            ring_c[0] + np.array([4.40, 0.0, 0.0]),
+            ring_c[0] + np.array([5.85, 0.5, 0.0]),
+            ring_c[0] + np.array([7.30, 0.0, 0.0]),
+        ],
+        dtype=np.float64,
+    )
+    z_guest_true = np.array([6] * 6 + [1] * 5 + [6, 6, 6, 7, 6], dtype=np.int64)
+    pos_guest_true = np.vstack([ring_c, ring_h[1:], chain_pts])
+    # 将客体坐标周期折叠进六方单胞，模拟真实 CIF 跨界截断
+    inv_hex = np.linalg.inv(cell_hex)
+    pos_guest_wrapped = ((pos_guest_true @ inv_hex) % 1.0) @ cell_hex
+    z_host = np.array([14, 8, 8], dtype=np.int64)
+    pos_host = np.array([[0.0, 0.0, 0.0], [1.60, 0.0, 0.0], [0.0, 1.60, 0.0]], dtype=np.float64)
+    z_comb = np.concatenate([z_host, z_guest_true])
+    pos_comb = np.vstack([pos_host, pos_guest_wrapped])
+
+    z_ext, pos_ext, n_osda, n_si = _extract_single_guest_coords(z_comb, pos_comb, cell_hex)
+    assert n_osda == 1 and n_si == 1 and len(z_ext) == len(z_guest_true)
+    # 检验展开后所有原始共价键长 (<=1.65 Å) 严格保持误差 < 1e-6 Å（不被撕裂）
+    d_true = np.linalg.norm(pos_guest_true[:, None, :] - pos_guest_true[None, :, :], axis=-1)
+    d_ext = np.linalg.norm(pos_ext[:, None, :] - pos_ext[None, :, :], axis=-1)
+    bond_mask = (d_true > 0.5) & (d_true < 1.65)
+    assert float(np.max(np.abs(d_true[bond_mask] - d_ext[bond_mask]))) < 1e-6, "MST 展开未能保持共价键长！"
+
+    gin_gas = generate_dreiding_gin(z_ext, pos_ext, None)
+    assert "C2   core C_R" in gin_gas and "H1   core H_" in gin_gas and "species" in gin_gas
 
     got_ev = """
       GENERAL UTILITY LATTICE PROGRAM (GULP 6.2)
@@ -87,7 +144,7 @@ def test_gulp_gin_and_got_parser() -> None:
     e_err, conv_err, err_msg = parse_gulp_got_energy(got_err)
     assert e_err is None and not conv_err and "ERROR" in err_msg
 
-    print("[PASS] GULP 6.2 Dreiding .gin 生成与 .got 能量/错误解析器校验通过")
+    print("[PASS] GULP 6.2 Dreiding species 映射、六方跨界 MST 展开与 .got 解析器校验通过")
 
 
 def _write_demo_zeolite_cifs(out_dir: Path) -> dict:
@@ -118,9 +175,42 @@ if not gulp_lib or not os.path.exists(os.path.join(gulp_lib, "dreiding.lib")):
 
 gin = sys.stdin.read()
 lines = [ln.strip() for ln in gin.splitlines() if ln.strip()]
-n_si = sum(1 for ln in lines if ln.startswith("Si3"))
-n_c  = sum(1 for ln in lines if ln.startswith("C_3"))
-n_n  = sum(1 for ln in lines if ln.startswith("N_3"))
+in_frac = False
+in_species = False
+frac_atoms = []
+species_map = {{}}
+for ln in lines:
+    low = ln.lower()
+    if low == "frac":
+        in_frac = True
+        in_species = False
+        continue
+    if low == "species":
+        in_frac = False
+        in_species = True
+        continue
+    if low.startswith("library") or low.startswith("output"):
+        in_frac = False
+        in_species = False
+        continue
+    if in_frac:
+        tok = ln.split()[0]
+        if "_" in tok:
+            print(f"ERROR : underscore in frac atom label {{tok}}", flush=True)
+            sys.exit(1)
+        frac_atoms.append(tok)
+    elif in_species:
+        parts = ln.split()
+        if len(parts) >= 3:
+            species_map[parts[0]] = parts[2]
+
+if not species_map or any(tok not in species_map for tok in frac_atoms):
+    print("ERROR : missing species mapping for frac atoms!", flush=True)
+    sys.exit(1)
+
+n_si = sum(1 for tok in frac_atoms if species_map[tok].startswith("Si"))
+n_c  = sum(1 for tok in frac_atoms if species_map[tok].startswith("C_"))
+n_n  = sum(1 for tok in frac_atoms if species_map[tok].startswith("N_"))
 
 # 特殊超时测试标记：若目录名包含 HANG_MOL 则休眠 6 秒触发 timeout=2s 熔断
 if "HANG_MOL" in os.getcwd():
@@ -304,8 +394,39 @@ def test_end_to_end_stage1_stage2_stage3_and_timeout_resume() -> None:
         )
 
 
+from src.screening.stage3_gulp_verifier import _archive_if_stale_pre_v2_csv
+
+
+def test_stale_pre_v2_csv_invalidation() -> None:
+    with tempfile.TemporaryDirectory(prefix="zeohge_stale_csv_") as tmp_s:
+        tmp = Path(tmp_s)
+        # 1. 含旧版 e_osda_gas_kj==0 的异常 CSV 必须被自动备份并清理
+        bad_csv = tmp / "stage3_gulp62_verified_top60.csv"
+        pd.DataFrame(
+            [
+                {"mol_id": "ZB_MONO_1", "zeolite_code": "AEI", "status": "ok", "e_osda_gas_kj": 0.0},
+                {"mol_id": "ZB_MONO_2", "zeolite_code": "CHA", "status": "ok", "e_osda_gas_kj": 0.0},
+            ]
+        ).to_csv(bad_csv, index=False)
+        archived = _archive_if_stale_pre_v2_csv(bad_csv, run_mode="full")
+        assert archived is True and not bad_csv.exists()
+        assert (tmp / "stage3_gulp62_verified_top60.csv.bak_pre_v2").exists()
+
+        # 2. 正常非零气相能的 full CSV 绝不被误删
+        good_csv = tmp / "stage3_good.csv"
+        pd.DataFrame(
+            [
+                {"mol_id": "ZB_MONO_1", "zeolite_code": "AEI", "status": "ok", "e_osda_gas_kj": 185.4},
+                {"mol_id": "ZB_MONO_2", "zeolite_code": "CHA", "status": "ok", "e_osda_gas_kj": 212.7},
+            ]
+        ).to_csv(good_csv, index=False)
+        assert _archive_if_stale_pre_v2_csv(good_csv, run_mode="full") is False and good_csv.exists()
+        print("[PASS] 旧版异常 GULP CSV 自动识别备份与正常缓存保留校验通过")
+
+
 if __name__ == "__main__":
     test_syntax_and_zero_torch_in_void_worker()
     test_gulp_gin_and_got_parser()
+    test_stale_pre_v2_csv_invalidation()
     test_end_to_end_stage1_stage2_stage3_and_timeout_resume()
     print("\n=== ALL PHASE 5 SCREENING & CROSS-PROCESS CHECKS PASSED ===")

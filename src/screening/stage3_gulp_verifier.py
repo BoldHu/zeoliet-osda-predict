@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -118,11 +119,49 @@ def summarize_gulp_verification(
         atomic_save_json(star_candidates_json_path, star_records)
 
     print(
-        f"[Stage3-GULP] 验证完成: ok={n_ok}/{n_total} (timeout={n_timeout}, failed={n_failed}) | "
+        f"[Stage3-GULP] 验证完成: ok={n_ok}/{n_total} (valid={summary['num_physically_valid']}, "
+        f"timeout={n_timeout}, failed={n_failed}) | "
         f"vs GULP MAE={summary['mae_osda_vs_gulp']} kJ/mol, ρ={summary['spearman_rho_vs_gulp']} | "
         f"加速比={summary['speedup_factor']}x | 明星新分子={len(star_records)}"
     )
     return summary
+
+
+def _archive_if_stale_pre_v2_csv(output_csv: Path, run_mode: str) -> bool:
+    """若云盘已有 CSV 含有 smoke 残留行或旧版下划线 bug 导致的 e_osda_gas_kj==0 异常行，自动备份并重置。"""
+    if not output_csv.exists() or output_csv.stat().st_size == 0:
+        return False
+    try:
+        df = pd.read_csv(output_csv)
+    except Exception:
+        return False
+    if df.empty:
+        return False
+
+    reasons: List[str] = []
+    if run_mode == "full" and "mol_id" in df.columns:
+        smoke_n = int(df["mol_id"].astype(str).str.startswith("ZB_SMOKE_").sum())
+        if smoke_n > 0:
+            reasons.append(f"含 {smoke_n} 条 smoke 残留记录")
+
+    if "status" in df.columns and "e_osda_gas_kj" in df.columns:
+        ok_df = df[df["status"] == "ok"]
+        if len(ok_df) > 0:
+            gas_vals = pd.to_numeric(ok_df["e_osda_gas_kj"], errors="coerce")
+            zero_gas_n = int((gas_vals.abs() < 1e-6).sum())
+            if zero_gas_n >= max(1, int(math.ceil(0.5 * len(ok_df)))):
+                reasons.append(f"{zero_gas_n}/{len(ok_df)} 条 ok 记录气相能为 0（旧版物种格式失效）")
+
+    if not reasons:
+        return False
+
+    backup_p = output_csv.with_name(f"{output_csv.name}.bak_pre_v2")
+    shutil.move(str(output_csv), str(backup_p))
+    print(
+        f"[Stage3-GULP] 检测到旧版/异常验证结果 CSV（{'；'.join(reasons)}），"
+        f"已备份至 {backup_p.name} 并自动清空按 Dreiding v2 协议重跑。"
+    )
+    return True
 
 
 def run_stage3_gulp_verification(
@@ -195,16 +234,21 @@ def run_stage3_gulp_verification(
     else:
         effective_manifest = manifest_p
 
+    output_csv_p = Path(output_csv)
+    if resume:
+        _archive_if_stale_pre_v2_csv(output_csv_p, run_mode=run_mode)
+
     if use_subprocess_worker:
         worker_script = get_repo_root() / "scripts" / "run_gulp_worker.py"
         cmd = [
             sys.executable,
             str(worker_script),
             "--manifest", str(effective_manifest),
-            "--output-csv", str(output_csv),
+            "--output-csv", str(output_csv_p),
             "--work-dir", str(work_dir),
             "--timeout", str(timeout_sec),
             "--workers", str(num_workers),
+            "--max-cycles", str(max_cycles),
         ]
         if gulp_bin is not None:
             cmd.extend(["--gulp-bin", str(gulp_bin)])
@@ -218,7 +262,7 @@ def run_stage3_gulp_verification(
 
         run_gulp_batch(
             manifest_path=effective_manifest,
-            output_csv=Path(output_csv),
+            output_csv=output_csv_p,
             work_root=Path(work_dir),
             gulp_bin=str(gulp_bin) if gulp_bin else None,
             gulp_lib=str(gulp_lib) if gulp_lib else None,
