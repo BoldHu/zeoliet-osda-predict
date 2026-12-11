@@ -5,7 +5,9 @@
 
 common:
   seed: 42
-  splits: ["random", "osda_scaffold", "zeolite_topology"]
+  # 7 大基线聚焦最具挑战性的跨沸石拓扑 OOD 划分 (zeolite_topology) 与 HGE-Former 公平对决；
+  # HGE-Former 自身已在 02 号笔记本完成全部 3 套划分 (random / osda_scaffold / zeolite_topology) 完整评测
+  splits: ["zeolite_topology"]
   external_test: "zenodo_15657107_moler"
   epochs_smoke: 12
   epochs_full: 15

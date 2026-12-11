@@ -215,6 +215,8 @@ def plot_fig2_benchmark_ood(
     output_dir: PathLike,
     formats: Sequence[str] = ("png", "pdf", "svg", "tiff"),
     dpi: int = 600,
+    bar_ylabel: Optional[str] = None,
+    spearman_xlabel: Optional[str] = None,
 ) -> Dict[str, str]:
     """绘制图 2：(a) Random 核密度回归；(b) OSDA-OOD 分组柱状；(c) 拓扑 OOD 小提琴图；(d) 外部集 ρ。"""
     setup_journal_style()
@@ -286,7 +288,7 @@ def plot_fig2_benchmark_ood(
         )
     ax_b.set_xticks(x_b)
     ax_b.set_xticklabels(models_b, rotation=32, ha="right", fontsize=7.2)
-    ax_b.set_ylabel(r"未见骨架 OOD 误差 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
+    ax_b.set_ylabel(bar_ylabel or r"未见骨架 OOD 误差 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
     ax_b.set_ylim(0, float(np.max(rmse_b)) * 1.18)
     ax_b.grid(True, axis="y", alpha=0.45)
     ax_b.legend(loc="upper right", frameon=True)
@@ -332,7 +334,7 @@ def plot_fig2_benchmark_ood(
     ax_d.set_yticks(y_d)
     ax_d.set_yticklabels(ext_names, fontsize=7.4)
     ax_d.set_xlim(0.0, min(1.06, float(np.max(rho_vals)) + 0.14))
-    ax_d.set_xlabel(r"外部 MoLeR 集排序相关系数 Spearman $\rho$")
+    ax_d.set_xlabel(spearman_xlabel or r"外部 MoLeR 集排序相关系数 Spearman $\rho$")
     ax_d.grid(True, axis="x", alpha=0.45)
     _add_panel_tag(ax_d, "(d)", x=-0.16, y=1.03)
 
