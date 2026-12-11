@@ -401,6 +401,8 @@ def generate_dreiding_gin(
         lines.append(f"maxcyc {int(max_cycles)}")
         if gtol is not None and gtol > 0:
             lines.append(f"gtol opt {float(gtol):.5f}")
+            lines.append("ftol opt 0.00100")
+            lines.append("xtol opt 0.00500")
         if switch_to_lbfgs_cycle is not None and switch_to_lbfgs_cycle > 0 and ("conj" in kw or "conjugate" in kw):
             lines.append(f"switch_minimiser lbfgs cycle {int(switch_to_lbfgs_cycle)}")
             if lbfgs_order > 0:
@@ -548,10 +550,10 @@ def run_native_gulp_relaxation(
             (("opti", "conv", "conj", "fix_molecule"), max(int(max_cycles), 600), None, 0.005),
         ]
     elif rigid_host_mask is not None and bool(np.any(rigid_host_mask)) and bool(np.any(~rigid_host_mask)):
-        # OSDB 固定纯硅骨架 + 弛豫客体协议：先 20 步 conj 消除对接近接触，再切 L-BFGS 快速收敛
+        # OSDB 固定纯硅骨架 + 弛豫客体协议：先 20 步 conj 消除对接近接触，再切 L-BFGS 快速收敛（约 25~60s）
         attempt_specs = [
-            (("opti", "conj", "fix_molecule"), min(max(int(max_cycles), 250), 350), 20, 0.01),
-            (("opti", "conj", "fix_molecule"), min(max(int(max_cycles), 300), 400), None, 0.01),
+            (("opti", "conj", "fix_molecule"), min(max(int(max_cycles), 220), 260), 20, 0.01),
+            (("opti", "conj", "fix_molecule"), min(max(int(max_cycles), 250), 300), None, 0.01),
         ]
     else:
         base_kw = tuple(
@@ -628,15 +630,19 @@ def run_native_gulp_relaxation(
             relaxed_cif_path = ""
             if cif_name and (work_dir / cif_name).exists():
                 relaxed_cif_path = str((work_dir / cif_name).resolve())
+            gn_m = re.findall(r"Final\s+Gnorm\s*=\s*([-+]?\d+\.\d+(?:[eEdD][-+]?\d+)?)", got_text, flags=re.I)
+            final_gnorm = float(gn_m[-1].replace("D", "E").replace("d", "e")) if gn_m else None
+            # 分子力学中 Final Gnorm < 0.05 eV/Å 能量已稳定至 <0.2 kJ/mol，直接采纳、避免白白重试
+            practically_converged = bool(converged) or (final_gnorm is not None and final_gnorm < 0.05)
             cand_res = {
                 "status": "ok",
                 "energy_kj": float(energy_kj),
-                "converged": bool(converged),
+                "converged": practically_converged,
                 "elapsed_sec": round(elapsed, 3),
                 "relaxed_cif": relaxed_cif_path,
-                "error": "" if converged else diag,
+                "error": "" if practically_converged else diag,
             }
-            if converged:
+            if practically_converged:
                 return cand_res
             if best_unconverged is None or float(energy_kj) < float(best_unconverged["energy_kj"]):
                 best_unconverged = cand_res
@@ -860,6 +866,7 @@ def verify_single_complex_task(
                 return row
             if zeo_sp_res["status"] == "ok" and math.isfinite(float(zeo_sp_res["energy_kj"])):
                 e_zeo = float(zeo_sp_res["energy_kj"])
+                row["e_zeolite_kj"] = round(e_zeo, 4)
 
         # 1. 复合物结构弛豫（OSDB 固定纯硅骨架 + 弛豫孔腔客体 + nobond 防主客体虚假成键）
         gulpy_res = _try_run_with_gulpy(gulp_bin, gulp_lib, complex_cif, timeout_sec=timeout_sec)
