@@ -202,7 +202,7 @@ def build_table1b_cross_split_generalization(
     }
     return export_three_line_table(
         df=cross_split_df,
-        caption="表 1b HGE-Former 在 OSDB 三大划分及未弛豫多构象集合上的全场景双单位定量评估",
+        caption="表 1b ZeoHGE 在 OSDB 三大划分及未弛豫多构象集合上的全场景双单位定量评估",
         label="tab:hge_cross_split",
         output_dir=output_dir,
         stem="table1b_hge_cross_split",
@@ -224,7 +224,7 @@ def build_table2_ablation_study(
     }
     return export_three_line_table(
         df=ablation_df,
-        caption="表 2 HGE-Former 关键物理模块消融实验性能统计（Model A 至 Model F）",
+        caption="表 2 ZeoHGE 关键物理模块消融实验性能统计（Model A 至 Model F）",
         label="tab:ablation_study",
         output_dir=output_dir,
         stem="table2_ablation_study",
@@ -249,7 +249,7 @@ def build_table3_top_novel_osdas(
             float_formats[c] = "{:.3f}"
     return export_three_line_table(
         df=star_df,
-        caption="表 3 经 HGE-Former 筛选与 GULP 6.2 Dreiding 力场验证的优选新型季铵盐模板剂",
+        caption="表 3 经 ZeoHGE 筛选与 GULP 6.2 Dreiding 力场验证的优选新型季铵盐模板剂",
         label="tab:top_novel_osdas",
         output_dir=output_dir,
         stem="table3_top_novel_osdas",

@@ -181,7 +181,7 @@ def plot_fig1_architecture_workflow(
     stages = [
         (4.0, 4.5, 20.0, 13.0, "第一阶：理化与孔腔初筛", "ZeoBind 230 万季铵盐\nSA $\\leq 3.8$，占据率 $0.45\\sim0.82$\n压缩至 $1.5\\sim3.0$ 万候选"),
         (28.0, 4.5, 20.0, 13.0, "第二阶：VOID 隔离对接", "/opt/envs/void_env 独立环境\nCHA 与 AEI 双目标相\n每配对生成 $K=8$ 粗构象"),
-        (52.0, 4.5, 20.0, 13.0, "HGE-Former 系综精排", "多构象并行 GPU 评估\n相选择性 $\\Delta \\hat{E}_{\\mathrm{sel}}$ 帕累托前沿\n新颖度 $S_{\\max}<0.55$ 选 Top 60"),
+        (52.0, 4.5, 20.0, 13.0, "ZeoHGE 系综精排", "多构象并行 GPU 评估\n相选择性 $\\Delta \\hat{E}_{\\mathrm{sel}}$ 帕累托前沿\n新颖度 $S_{\\max}<0.55$ 选 Top 60"),
         (76.0, 4.5, 20.0, 13.0, "第三阶：GULP 6.2 验证", "Dreiding 力场弛豫闭环\n$240\\,\\mathrm{s}$ 超时守护与增量落盘\n甄选 Top 6 明星模板剂"),
     ]
     for sx, sy, sw, sh, stitle, sbody in stages:
@@ -857,7 +857,7 @@ def plot_fig7_gulp_verification_and_stars(
     ax_a.set_xlim(lo, hi)
     ax_a.set_ylim(lo, hi)
     ax_a.set_xlabel(r"GULP 6.2 弛豫结合能 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
-    ax_a.set_ylabel(r"HGE-Former 预测结合能 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
+    ax_a.set_ylabel(r"ZeoHGE 预测结合能 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
     ax_a.grid(True, alpha=0.45)
     ax_a.legend(loc="lower right", fontsize=6.5)
     _add_panel_tag(ax_a, "(a)", x=-0.15, y=1.04)
