@@ -574,7 +574,9 @@ def run_stage3_stratified_calibration(
                     for rec in chunk_meta:
                         poses = [ds[int(idx)] for idx in rec["lmdb_indices"]]
                         dmins = [
-                            float(p.xi_clash[0].item()) if hasattr(p, "xi_clash") and p.xi_clash.numel() > 0 else 2.5
+                            float(p.xi_clash.reshape(-1)[0].item())
+                            if hasattr(p, "xi_clash") and p.xi_clash.numel() > 0
+                            else 2.5
                             for p in poses
                         ]
                         chunk_sets.append(
@@ -586,8 +588,8 @@ def run_stage3_stratified_calibration(
                                 "pose_dmins": dmins,
                                 "n_heavy": int(rec["n_heavy"]),
                                 "sa_score": float(rec["sa_score"]),
-                                "n_osda": float(rec.get("n_osda", poses[0].n_osda.item())),
-                                "n_si": float(rec.get("n_si", poses[0].n_si.item())),
+                                "n_osda": float(rec.get("n_osda", poses[0].n_osda.reshape(-1)[0].item())),
+                                "n_si": float(rec.get("n_si", poses[0].n_si.reshape(-1)[0].item())),
                                 "poses": poses,
                                 "y_osda": 0.0,
                                 "y_si": 0.0,
@@ -627,7 +629,7 @@ def run_stage3_stratified_calibration(
                                 "hge_inference_ms": round(ms_pair, 3),
                             }
                         )
-                    if b_idx % 10 == 0 or b_idx == len(starts):
+                    if b_idx == 1 or b_idx % 5 == 0 or b_idx == len(starts):
                         print(f"[Stage3-Calib] HGE 推理进度: {b_idx}/{len(starts)} 批 ({len(scored_rows)}/{len(pool_items)} 对, {time.perf_counter()-t0:.1f}s)")
         finally:
             ds.close()
