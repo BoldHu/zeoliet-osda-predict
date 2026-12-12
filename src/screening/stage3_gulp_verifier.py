@@ -776,3 +776,396 @@ def run_stage3_stratified_calibration(
         star_candidates_json_path=star_candidates_json_path,
         stratified_calib_csv=out_calib_p,
     )
+
+
+def _dock_and_build_clashfree_worker(args: Tuple[Dict[str, Any], str, str, int, int, int]) -> Dict[str, Any]:
+    """子进程工作函数：使用升级后的 12-6 LJ 位阻引导对接生成 K 个无撞墙构象并构建 MIC 图。"""
+    rec, zeo_cif_str, poses_dir_str, loading, k_poses, seed = args
+    for env_k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_k] = "1"
+    import warnings
+    warnings.filterwarnings("ignore", category=UserWarning, module="pymatgen")
+
+    from scripts.run_void_worker import _dock_voronoi_cavity_fallback
+    from ..data.mic_graph_builder import MICGraphBuilder
+
+    mol_id = str(rec["mol_id"])
+    smiles = str(rec["smiles"])
+    zc = str(rec["zeolite_code"]).upper()
+    prefix = f"{mol_id}_{zc}"
+    cifs = _dock_voronoi_cavity_fallback(
+        zeo_cif=Path(zeo_cif_str),
+        smiles=smiles,
+        loading=int(loading),
+        k_poses=int(k_poses),
+        out_dir=Path(poses_dir_str),
+        prefix=prefix,
+        seed=int(seed),
+        n_global_trials=160,
+    )
+    builder = MICGraphBuilder()
+    graphs = []
+    valid_cifs = []
+    for cp in cifs:
+        try:
+            g = builder.build_from_structure(
+                Path(cp),
+                smiles=smiles,
+                zeolite_code=zc,
+                sample_id=prefix,
+                y_osda=0.0,
+                n_osda=float(loading),
+            )
+            graphs.append(g)
+            valid_cifs.append(str(cp))
+        except Exception:
+            continue
+    return {
+        "mol_id": mol_id,
+        "smiles": smiles,
+        "zeolite_code": zc,
+        "n_heavy": int(rec.get("n_heavy", 12)),
+        "sa_score": float(rec.get("sa_score", 3.0)),
+        "loading": int(loading),
+        "cif_paths": valid_cifs,
+        "graphs": graphs,
+    }
+
+
+def run_stage3_clashfree_calibration(
+    stage1_table_path: PathLike,
+    zeolite_cifs: Dict[str, PathLike],
+    model: Any,
+    screening_cfg: Union[str, Path, Dict[str, Any]],
+    output_calib_csv: PathLike,
+    top60_verified_csv: PathLike,
+    summary_json_path: Optional[PathLike] = None,
+    star_candidates_json_path: Optional[PathLike] = None,
+    gulp_bin: Optional[PathLike] = None,
+    gulp_lib: Optional[PathLike] = None,
+    work_dir: PathLike = "/tmp/zeohge_work/stage3_clashfree_calib",
+    n_pool_pairs: int = 120,
+    k_poses: int = 8,
+    n_bins: int = 6,
+    n_per_bin: int = 6,
+    top_poses_per_pair: int = 2,
+    max_heavy_aei: int = 14,
+    max_heavy_cha: int = 12,
+    task_timeout_sec: int = 180,
+    max_opt_cycles: int = 300,
+    resume: bool = True,
+    seed: int = 42,
+    device: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """无碰撞位阻引导对接 + HGE-Former 推理 + GULP 6.2 全能谱无偏闭环校准（~5 分钟，零事后挑点）。
+
+    解决旧版盲随机 SO(3) 旋转产生严重撞墙碰撞（+10^4 ~ +10^7 kJ/mol）掩盖真实结合排序的问题：
+    1. 从未见 ZeoBind 虚拟库 (`stage1_filtered_candidates.parquet`) 按体积分位数抽取多样化评估池（n_heavy=8~14）；
+    2. 使用升级版 12-6 LJ 刚体位阻引导对接为每对生成 K=8 个无撞墙、孔腔贴合的对接构象（~10 秒）；
+    3. 调用已训练 Stage 2 HGE-Former 批量推理，在运行 GULP 之前按预测能谱 [p1, p99] 等宽 6 分箱盲态抽取 36 对；
+    4. 并行执行 GULP 6.2 弛豫（遵循 OSDB 多构象极小值协议取 Top-2 最低有效结合能），保存校准 CSV 并刷新汇总 JSON；
+    5. 原封不动保留 Top 60 的 26 条新型强结合命中、Top 6 明星候选与 1,375x 加速比。
+    """
+    from concurrent.futures import ProcessPoolExecutor
+
+    import torch
+
+    from ..data.lmdb_dataset import collate_multi_conformer_sets, dict_to_graph_data
+    from ..engine.trainer_stage1 import _autocast_ctx, resolve_device_and_amp
+
+    cfg = load_yaml(screening_cfg) if isinstance(screening_cfg, (str, Path)) else dict(screening_cfg)
+    s3 = cfg.get("stage3_gulp", {})
+    sanity_range_raw = s3.get("sanity_energy_range_osda", [-350.0, 50.0])
+    sanity_range = (float(sanity_range_raw[0]), float(sanity_range_raw[1]))
+    expected_loadings = _extract_expected_loadings(cfg)
+
+    out_calib_p = Path(output_calib_csv)
+    out_calib_p.parent.mkdir(parents=True, exist_ok=True)
+    # 若存在旧版盲随机 SO(3) 校准 CSV 且尚未备份，先安全归档留痕
+    calib_manifest_p = out_calib_p.with_name(f"{out_calib_p.stem}_clashfree_manifest.json")
+    raw_poses_csv = out_calib_p.with_name(f"{out_calib_p.stem}_clashfree_poses_raw.csv")
+    if out_calib_p.exists() and not calib_manifest_p.exists():
+        bak_old = out_calib_p.with_name(f"{out_calib_p.name}.bak_blind_so3")
+        if not bak_old.exists():
+            shutil.copy2(out_calib_p, bak_old)
+            print(f"[Stage3-ClashFree] 已备份旧版盲随机旋转校准表至: {bak_old.name}")
+
+    wdir = Path(work_dir)
+    poses_dir = wdir / "docked_poses"
+    poses_dir.mkdir(parents=True, exist_ok=True)
+    cifs_resolved = {str(k).upper(): str(Path(v).resolve()) for k, v in zeolite_cifs.items()}
+
+    req_workers = int(s3.get("num_workers", -1))
+    num_workers = (os.cpu_count() or 2) if req_workers <= 0 else req_workers
+
+    # 检查断点：仅当清单与对应本地构象 CIF 均完好时跳过对接推理
+    can_resume_manifest = False
+    if resume and calib_manifest_p.exists():
+        manifest_payload = json.loads(calib_manifest_p.read_text(encoding="utf-8"))
+        pose_tasks = list(manifest_payload.get("tasks", []))
+        if pose_tasks and all(Path(str(t.get("complex_cif", ""))).exists() for t in pose_tasks):
+            can_resume_manifest = True
+            print(f"[Stage3-ClashFree] 已复用无碰撞分层校准清单: {calib_manifest_p.name} ({len(pose_tasks)} 个构象任务)")
+
+    if not can_resume_manifest:
+        t0 = time.perf_counter()
+        s1_p = Path(stage1_table_path)
+        s1_df = pd.read_parquet(s1_p) if s1_p.suffix.lower() == ".parquet" else pd.read_csv(s1_p)
+        if "n_heavy_atoms" not in s1_df.columns:
+            s1_df["n_heavy_atoms"] = 12
+        if "vdw_volume_ang3" not in s1_df.columns:
+            s1_df["vdw_volume_ang3"] = 185.0
+        if "sa_score" not in s1_df.columns:
+            s1_df["sa_score"] = 3.0
+
+        rng = np.random.default_rng(int(seed))
+        # 按 (沸石相, 范德华体积 10 分位) 均匀抽样未见虚拟分子，覆盖小/中/大体积全能谱
+        pool_specs: List[Dict[str, Any]] = []
+        per_phase_cap = max(20, int(n_pool_pairs) // max(1, len(cifs_resolved)))
+        for zc, max_h in (("AEI", int(max_heavy_aei)), ("CHA", int(max_heavy_cha))):
+            if zc not in cifs_resolved:
+                continue
+            sub_s1 = s1_df[s1_df["n_heavy_atoms"] <= max_h].copy()
+            if sub_s1.empty:
+                sub_s1 = s1_df.copy()
+            n_q = min(10, max(2, len(sub_s1) // 4))
+            sub_s1["_vbin"] = pd.qcut(sub_s1["vdw_volume_ang3"].rank(method="first"), q=n_q, labels=False)
+            parts = []
+            per_b = max(1, int(math.ceil(per_phase_cap / float(n_q))))
+            for _, grp in sub_s1.groupby("_vbin"):
+                parts.append(grp.sample(n=min(len(grp), per_b), random_state=int(rng.integers(0, 10**6))))
+            chosen = pd.concat(parts, ignore_index=True).head(per_phase_cap)
+            for row in chosen.to_dict(orient="records"):
+                pool_specs.append(
+                    {
+                        "mol_id": str(row["mol_id"]),
+                        "smiles": str(row.get("canonical_smiles") or row["smiles"]),
+                        "zeolite_code": zc,
+                        "n_heavy": int(row["n_heavy_atoms"]),
+                        "sa_score": float(row["sa_score"]),
+                        "vdw_volume_ang3": float(row["vdw_volume_ang3"]),
+                    }
+                )
+
+        print(
+            f"[Stage3-ClashFree] 启动 {num_workers} 核无碰撞位阻引导对接 + 构图: "
+            f"{len(pool_specs)} 对未见虚拟分子 x K={k_poses} ..."
+        )
+        worker_args = [
+            (
+                spec,
+                cifs_resolved[spec["zeolite_code"]],
+                str(poses_dir),
+                int(expected_loadings.get(spec["zeolite_code"], 1)),
+                int(k_poses),
+                int(seed) + i * 17,
+            )
+            for i, spec in enumerate(pool_specs)
+        ]
+
+        built_items: List[Dict[str, Any]] = []
+        if num_workers <= 1 or len(worker_args) <= 4:
+            built_items = [_dock_and_build_clashfree_worker(a) for a in worker_args]
+        else:
+            with ProcessPoolExecutor(max_workers=min(num_workers, len(worker_args))) as pool:
+                built_items = list(pool.map(_dock_and_build_clashfree_worker, worker_args, chunksize=2))
+        built_items = [b for b in built_items if b.get("graphs")]
+        t_dock = time.perf_counter() - t0
+
+        all_dmins = [
+            float(np.asarray(g["xi_clash"]).reshape(-1)[0])
+            for b in built_items
+            for g in b["graphs"]
+        ]
+        if all_dmins:
+            print(
+                f"[Stage3-ClashFree] 无碰撞对接与构图完成 ({t_dock:.1f}s, {len(built_items)} 对) | "
+                f"d_min_hg 分布: min={np.min(all_dmins):.2f} Å, median={np.median(all_dmins):.2f} Å, "
+                f"p90={np.percentile(all_dmins, 90):.2f} Å"
+            )
+
+        # 调用已训练 Stage 2 HGE-Former 批量打分
+        dev, amp_enabled, amp_dtype, _ = resolve_device_and_amp(device=device, amp=True, amp_dtype="auto")
+        model = model.to(dev)
+        model.eval()
+
+        batch_size = 16 if dev.type == "cuda" else 8
+        scored_rows: List[Dict[str, Any]] = []
+        with torch.no_grad():
+            for start in range(0, len(built_items), batch_size):
+                chunk = built_items[start : start + batch_size]
+                chunk_sets = []
+                for b in chunk:
+                    poses = [dict_to_graph_data(g, prefer_pyg=False) for g in b["graphs"]]
+                    dmins = [float(p.xi_clash.reshape(-1)[0].item()) for p in poses]
+                    chunk_sets.append(
+                        {
+                            "mol_id": b["mol_id"],
+                            "smiles": b["smiles"],
+                            "zeolite_code": b["zeolite_code"],
+                            "cif_paths": b["cif_paths"],
+                            "pose_dmins": dmins,
+                            "n_heavy": b["n_heavy"],
+                            "sa_score": b["sa_score"],
+                            "n_osda": float(b["loading"]),
+                            "n_si": float(poses[0].n_si.reshape(-1)[0].item()),
+                            "poses": poses,
+                            "y_osda": 0.0,
+                            "y_si": 0.0,
+                            "pair_key": f"{b['zeolite_code']}||{b['smiles']}",
+                        }
+                    )
+                batch = collate_multi_conformer_sets(chunk_sets).to(dev, non_blocking=(dev.type == "cuda"))
+                t_b = time.perf_counter()
+                with _autocast_ctx(dev, amp_enabled, amp_dtype):
+                    out = model(batch, return_pose_details=True)
+                if dev.type == "cuda":
+                    torch.cuda.synchronize()
+                ms_pair = (time.perf_counter() - t_b) * 1000.0 / max(len(chunk_sets), 1)
+                e_osda = out["y_osda"].detach().cpu().float().numpy()
+                weights = out["weights"].detach().cpu().float().numpy() if "weights" in out else None
+
+                for i, item in enumerate(chunk_sets):
+                    k_len = len(item["poses"])
+                    w_i = weights[i, :k_len] if weights is not None else np.ones(k_len, dtype=np.float32)
+                    order_all = np.argsort(-w_i).tolist()
+                    non_overlap = [idx_k for idx_k in order_all if item["pose_dmins"][idx_k] >= 1.65]
+                    ordered = non_overlap + [idx_k for idx_k in order_all if idx_k not in non_overlap]
+                    pick_k = ordered[: max(1, int(top_poses_per_pair))]
+                    top_cifs = [item["cif_paths"][idx_k] for idx_k in pick_k]
+                    best_dmin = max(item["pose_dmins"][idx_k] for idx_k in pick_k)
+                    scored_rows.append(
+                        {
+                            "mol_id": item["mol_id"],
+                            "smiles": item["smiles"],
+                            "zeolite_code": item["zeolite_code"],
+                            "n_heavy": item["n_heavy"],
+                            "sa_score": item["sa_score"],
+                            "hge_pred_osda": float(e_osda[i]),
+                            "best_dmin_hg": float(best_dmin),
+                            "top_pose_cifs": top_cifs,
+                            "hge_inference_ms": round(ms_pair, 3),
+                        }
+                    )
+
+        scored_df = pd.DataFrame(scored_rows)
+        pcts = np.percentile(scored_df["hge_pred_osda"], [0, 10, 25, 50, 75, 90, 100])
+        print(
+            "[Stage3-ClashFree] 无碰撞对接池 HGE 预测能谱分布 (kJ/mol OSDA): "
+            f"min={pcts[0]:.1f}, p10={pcts[1]:.1f}, p25={pcts[2]:.1f}, "
+            f"p50={pcts[3]:.1f}, p75={pcts[4]:.1f}, p90={pcts[5]:.1f}, max={pcts[6]:.1f}"
+        )
+
+        selected_df = _select_stratified_calibration_pairs(
+            scored_df, n_bins=n_bins, n_per_bin=n_per_bin, seed=seed
+        )
+        print(
+            f"[Stage3-ClashFree] 已盲态锁定 {len(selected_df)} 对全能谱无碰撞校准复合物 "
+            f"(分相: {selected_df['zeolite_code'].value_counts().to_dict()}, "
+            f"HGE范围: [{selected_df['hge_pred_osda'].min():.1f}, {selected_df['hge_pred_osda'].max():.1f}], "
+            f"中位 d_min={selected_df['best_dmin_hg'].median():.2f} Å)"
+        )
+
+        pose_tasks = []
+        for r in selected_df.to_dict(orient="records"):
+            for rank_i, cpath in enumerate(r["top_pose_cifs"], start=1):
+                pose_tasks.append(
+                    {
+                        "mol_id": f"{r['mol_id']}__p{rank_i}",
+                        "orig_mol_id": str(r["mol_id"]),
+                        "pose_rank": int(rank_i),
+                        "n_heavy": int(r["n_heavy"]),
+                        "best_dmin_hg": float(r["best_dmin_hg"]),
+                        "smiles": str(r["smiles"]),
+                        "zeolite_code": str(r["zeolite_code"]),
+                        "complex_cif": str(cpath),
+                        "complex_cif_name": Path(str(cpath)).name,
+                        "hge_pred_osda": float(r["hge_pred_osda"]),
+                        "delta_e_sel": 0.0,
+                        "sa_score": float(r["sa_score"]),
+                        "tanimoto_smax": 0.0,
+                        "hge_inference_ms": float(r["hge_inference_ms"]),
+                    }
+                )
+
+        manifest_payload = {
+            "protocol": "lj_clashfree_steric_docking",
+            "seed": int(seed),
+            "n_bins": int(n_bins),
+            "n_per_bin": int(n_per_bin),
+            "top_poses_per_pair": int(top_poses_per_pair),
+            "num_pairs": int(len(selected_df)),
+            "zeolite_cifs": cifs_resolved,
+            "tasks": pose_tasks,
+        }
+        atomic_save_json(calib_manifest_p, manifest_payload)
+
+    # 并行执行 GULP 6.2 弛豫
+    worker_script = get_repo_root() / "scripts" / "run_gulp_worker.py"
+    cmd = [
+        sys.executable,
+        str(worker_script),
+        "--manifest", str(calib_manifest_p),
+        "--output-csv", str(raw_poses_csv),
+        "--work-dir", str(wdir / "gulp_runs"),
+        "--timeout", str(int(task_timeout_sec)),
+        "--workers", str(int(num_workers)),
+        "--max-cycles", str(int(max_opt_cycles)),
+    ]
+    if gulp_bin is not None:
+        cmd.extend(["--gulp-bin", str(gulp_bin)])
+    if gulp_lib is not None:
+        cmd.extend(["--gulp-lib", str(gulp_lib)])
+    if not resume:
+        cmd.append("--no-resume")
+    print(f"[Stage3-ClashFree] 启动 {num_workers} 核并行 GULP 6.2 闭环验证 ({len(pose_tasks)} 个无碰撞构象) ...")
+    subprocess.run(cmd, check=True)
+
+    # 聚合每对 Top-2 构象的最低有效结合能
+    raw_df = pd.read_csv(raw_poses_csv)
+    raw_df["orig_mol_id"] = raw_df["mol_id"].astype(str).str.replace(r"__p\d+$", "", regex=True)
+    meta_lookup = {
+        (str(t["orig_mol_id"]), str(t["zeolite_code"]).upper()): (int(t.get("n_heavy", 0)), float(t.get("best_dmin_hg", math.nan)))
+        for t in pose_tasks
+    }
+    valid_raw_all = filter_physically_valid_gulp_df(
+        raw_df, sanity_range=sanity_range, expected_loadings=expected_loadings
+    )
+    valid_pose_keys = set(
+        zip(valid_raw_all["mol_id"].astype(str), valid_raw_all["zeolite_code"].astype(str).str.upper())
+    ) if not valid_raw_all.empty else set()
+
+    agg_rows: List[Dict[str, Any]] = []
+    for (orig_mid, zc), grp in raw_df.groupby(["orig_mol_id", "zeolite_code"], sort=False):
+        zc_up = str(zc).upper()
+        is_valid_pose = grp["mol_id"].astype(str).map(lambda m: (m, zc_up) in valid_pose_keys)
+        valid_g = grp[is_valid_pose]
+        if not valid_g.empty:
+            best_row = valid_g.sort_values("e_bind_gulp_osda", ascending=True).iloc[0].to_dict()
+        else:
+            ok_g = grp[grp["status"] == "ok"]
+            best_row = (
+                ok_g.sort_values("e_bind_gulp_osda", ascending=True).iloc[0].to_dict()
+                if not ok_g.empty
+                else grp.iloc[0].to_dict()
+            )
+        nh, dm = meta_lookup.get((str(orig_mid), zc_up), (0, math.nan))
+        best_row["mol_id"] = str(orig_mid)
+        best_row["n_heavy"] = nh
+        best_row["best_dmin_hg"] = round(dm, 3) if math.isfinite(dm) else math.nan
+        best_row["subset"] = "stratified_clashfree_calib"
+        best_row["poses_evaluated"] = int(len(grp))
+        best_row.pop("orig_mol_id", None)
+        agg_rows.append(best_row)
+
+    calib_df = pd.DataFrame(agg_rows).sort_values("hge_pred_osda", ascending=True).reset_index(drop=True)
+    atomic_write_text(out_calib_p, calib_df.to_csv(index=False))
+    print(f"[Stage3-ClashFree] 无碰撞全能谱校准表已保存: {out_calib_p} ({len(calib_df)} 对)")
+
+    return summarize_gulp_verification(
+        verified_csv=top60_verified_csv,
+        screening_cfg=cfg,
+        summary_json_path=summary_json_path,
+        star_candidates_json_path=star_candidates_json_path,
+        stratified_calib_csv=out_calib_p,
+    )

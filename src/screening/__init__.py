@@ -19,6 +19,7 @@ from .stage2_void_runner import (
 )
 from .stage3_gulp_verifier import (
     filter_physically_valid_gulp_df,
+    run_stage3_clashfree_calibration,
     run_stage3_gulp_verification,
     run_stage3_stratified_calibration,
     summarize_gulp_verification,
@@ -42,4 +43,5 @@ __all__ = [
     "summarize_gulp_verification",
     "run_stage3_gulp_verification",
     "run_stage3_stratified_calibration",
+    "run_stage3_clashfree_calibration",
 ]

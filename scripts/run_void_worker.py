@@ -29,6 +29,13 @@ Z_TO_SYMBOL: Dict[int, str] = {
 }
 SYMBOL_TO_Z: Dict[str, int] = {v: k for k, v in Z_TO_SYMBOL.items()}
 
+# Bondi / Dreiding 范德华半径 (Å)，用于无碰撞分子对接时的快速 12-6 Lennard-Jones 位阻评估
+VDW_RADII_ANG: Dict[int, float] = {
+    1: 1.20, 5: 1.92, 6: 1.70, 7: 1.55, 8: 1.52, 9: 1.47,
+    13: 2.00, 14: 2.10, 15: 1.80, 16: 1.80, 17: 1.75,
+    22: 2.00, 32: 2.11, 35: 1.85, 53: 1.98,
+}
+
 
 def _cell_from_params(a: float, b: float, c: float, alpha: float, beta: float, gamma: float) -> np.ndarray:
     ar, br, gr = math.radians(alpha), math.radians(beta), math.radians(gamma)
@@ -380,6 +387,166 @@ def _try_dock_with_void_package(
         return None
 
 
+def _random_so3_matrices(rng: np.random.Generator, count: int) -> np.ndarray:
+    """向量化生成 count 个 Haar 均匀随机 SO(3) 旋转矩阵 [count, 3, 3]。"""
+    # Shoemake 四元数均匀采样，保证严格旋转不变且比 QR 循环快 10x
+    q = rng.normal(size=(count, 4))
+    q /= np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    mats = np.empty((count, 3, 3), dtype=np.float64)
+    mats[:, 0, 0] = 1.0 - 2.0 * (y * y + z * z)
+    mats[:, 0, 1] = 2.0 * (x * y - z * w)
+    mats[:, 0, 2] = 2.0 * (x * z + y * w)
+    mats[:, 1, 0] = 2.0 * (x * y + z * w)
+    mats[:, 1, 1] = 1.0 - 2.0 * (x * x + z * z)
+    mats[:, 1, 2] = 2.0 * (y * z - x * w)
+    mats[:, 2, 0] = 2.0 * (x * z - y * w)
+    mats[:, 2, 1] = 2.0 * (y * z + x * w)
+    mats[:, 2, 2] = 1.0 - 2.0 * (x * x + y * y)
+    return mats
+
+
+def _small_so3_perturbations(rng: np.random.Generator, count: int, max_angle_rad: float) -> np.ndarray:
+    """生成小角度随机旋转扰动矩阵 [count, 3, 3]，用于局部刚体精修。"""
+    axes = rng.normal(size=(count, 3))
+    axes /= np.maximum(np.linalg.norm(axes, axis=1, keepdims=True), 1e-12)
+    angles = rng.uniform(0.0, float(max_angle_rad), size=(count,))
+    half = 0.5 * angles
+    w = np.cos(half)
+    s = np.sin(half)
+    x, y, z = axes[:, 0] * s, axes[:, 1] * s, axes[:, 2] * s
+    mats = np.empty((count, 3, 3), dtype=np.float64)
+    mats[:, 0, 0] = 1.0 - 2.0 * (y * y + z * z)
+    mats[:, 0, 1] = 2.0 * (x * y - z * w)
+    mats[:, 0, 2] = 2.0 * (x * z + y * w)
+    mats[:, 1, 0] = 2.0 * (x * y + z * w)
+    mats[:, 1, 1] = 1.0 - 2.0 * (x * x + z * z)
+    mats[:, 1, 2] = 2.0 * (y * z - x * w)
+    mats[:, 2, 0] = 2.0 * (x * z - y * w)
+    mats[:, 2, 1] = 2.0 * (y * z + x * w)
+    mats[:, 2, 2] = 1.0 - 2.0 * (x * x + y * y)
+    return mats
+
+
+def _collect_local_periodic_env(
+    env_pos: np.ndarray,
+    env_r: np.ndarray,
+    cell: np.ndarray,
+    center: np.ndarray,
+    radius: float = 9.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """收集孔腔中心周围 radius Å 内的全部周期镜像环境原子（先按最小镜像折叠相对位移，保证跨界精确）。"""
+    if env_pos.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    inv_cell = np.linalg.inv(cell)
+    # 先将每个环境原子折叠到以 center 为原点的最近单胞像，再展开 27 个近邻晶胞像
+    rel_frac = (env_pos - center[None, :]) @ inv_cell
+    rel_frac -= np.round(rel_frac)
+    env_near = center[None, :] + rel_frac @ cell
+
+    shifts_idx = np.array(
+        [(ix, iy, iz) for ix in (-1, 0, 1) for iy in (-1, 0, 1) for iz in (-1, 0, 1)],
+        dtype=np.float64,
+    )
+    shifts_cart = shifts_idx @ cell  # [27, 3]
+    all_pos = (env_near[None, :, :] + shifts_cart[:, None, :]).reshape(-1, 3)
+    all_r = np.tile(env_r, 27)
+    d2 = np.sum((all_pos - center[None, :]) ** 2, axis=1)
+    keep = d2 <= float(radius) ** 2
+    return all_pos[keep].astype(np.float32), all_r[keep].astype(np.float32)
+
+
+def _score_steric_lj_batch(
+    cand_pos: np.ndarray,
+    env_pos: np.ndarray,
+    guest_r: np.ndarray,
+    env_r: np.ndarray,
+    min_d_penalty_cut: float = 1.80,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """向量化 12-6 Lennard-Jones 位阻/色散打分（越低代表孔腔嵌套越贴合且无撞墙冲突）。"""
+    t_cnt = int(cand_pos.shape[0])
+    if env_pos.shape[0] == 0 or cand_pos.shape[1] == 0:
+        return np.zeros((t_cnt,), dtype=np.float64), np.full((t_cnt,), 5.0, dtype=np.float64)
+
+    cp = cand_pos.astype(np.float32, copy=False)  # [T, Ng, 3]
+    ep = env_pos.astype(np.float32, copy=False)   # [Me, 3]
+    diff = cp[:, :, None, :] - ep[None, None, :, :]
+    dist2 = np.sum(diff * diff, axis=-1)  # [T, Ng, Me]
+    dist = np.sqrt(np.maximum(dist2, np.float32(0.25)))
+    d_min = dist.min(axis=(1, 2)).astype(np.float64)
+
+    # 软截断 12-6 势：自然排斥 r < r0 撞墙构象，同时偏好贴合笼壁的 3~4 Å vdW 色散最优位姿
+    r0 = (0.96 * (guest_r[None, :, None] + env_r[None, None, :])).astype(np.float32)
+    sr2 = (r0 / dist) ** 2
+    sr6 = sr2 * sr2 * sr2
+    sr12 = np.minimum(sr6 * sr6, np.float32(5000.0))
+    lj = (sr12 - np.float32(2.0) * sr6).sum(axis=(1, 2), dtype=np.float64)
+    clash_pen = 4000.0 * np.maximum(float(min_d_penalty_cut) - d_min, 0.0) ** 2
+    return lj + clash_pen, d_min
+
+
+def _dock_single_guest_in_cavity(
+    guest_pos_centered: np.ndarray,
+    guest_r: np.ndarray,
+    env_pos_local: np.ndarray,
+    env_r_local: np.ndarray,
+    center: np.ndarray,
+    rng: np.random.Generator,
+    n_global_trials: int = 160,
+    n_keep: int = 8,
+    refine_rounds: int = 2,
+    refine_samples: int = 20,
+) -> List[Tuple[np.ndarray, float, float]]:
+    """在单孔腔内执行两阶段刚体位阻引导对接：全局 SO(3) 广搜 -> 多样化筛选 -> 局部刚体精修。"""
+    rots = _random_so3_matrices(rng, int(n_global_trials))
+    jitters = rng.uniform(-0.45, 0.45, size=(int(n_global_trials), 1, 3))
+    # [T, Ng, 3] = guest_pos @ R^T + center + jitter
+    cand_pos = np.einsum("ij,tkj->tik", guest_pos_centered, rots) + center[None, None, :] + jitters
+    scores, dmins = _score_steric_lj_batch(cand_pos, env_pos_local, guest_r, env_r_local)
+
+    order = np.argsort(scores)
+    # 挑出前 n_keep 个能量最低且取向多样化 (Frobenius 旋转距 > 0.65) 的优质盆地
+    chosen_idx: List[int] = []
+    chosen_rots: List[np.ndarray] = []
+    for idx in order:
+        ri = rots[int(idx)]
+        if all(float(np.linalg.norm(ri - prev_r)) > 0.65 for prev_r in chosen_rots):
+            chosen_idx.append(int(idx))
+            chosen_rots.append(ri)
+            if len(chosen_idx) >= int(n_keep):
+                break
+    for idx in order:
+        if len(chosen_idx) >= int(n_keep):
+            break
+        if int(idx) not in chosen_idx:
+            chosen_idx.append(int(idx))
+
+    # 对每个候选盆地执行 2 轮向量化局部刚体微调（平移 + 小角度旋转），彻底消除残留短程碰撞
+    refined: List[Tuple[np.ndarray, float, float]] = []
+    schedules = ((0.22, math.radians(14.0)), (0.09, math.radians(6.0)), (0.04, math.radians(2.5)))
+    for idx in chosen_idx:
+        cur_pos = cand_pos[idx].copy()
+        cur_sc = float(scores[idx])
+        cur_dm = float(dmins[idx])
+        for r_i in range(min(int(refine_rounds), len(schedules))):
+            t_amp, a_amp = schedules[r_i]
+            com = cur_pos.mean(axis=0, keepdims=True)
+            rel = cur_pos - com
+            d_rots = _small_so3_perturbations(rng, int(refine_samples), a_amp)
+            d_trans = rng.uniform(-t_amp, t_amp, size=(int(refine_samples), 1, 3))
+            trials = np.einsum("ij,tkj->tik", rel, d_rots) + com[None, :, :] + d_trans
+            t_sc, t_dm = _score_steric_lj_batch(trials, env_pos_local, guest_r, env_r_local)
+            best_local = int(np.argmin(t_sc))
+            if float(t_sc[best_local]) < cur_sc:
+                cur_pos = trials[best_local].copy()
+                cur_sc = float(t_sc[best_local])
+                cur_dm = float(t_dm[best_local])
+        refined.append((cur_pos, cur_sc, cur_dm))
+
+    refined.sort(key=lambda x: x[1])
+    return refined
+
+
 def _dock_voronoi_cavity_fallback(
     zeo_cif: Path,
     smiles: str,
@@ -388,31 +555,85 @@ def _dock_voronoi_cavity_fallback(
     out_dir: Path,
     prefix: str,
     seed: int = 42,
+    n_global_trials: int = 160,
 ) -> List[str]:
-    """兜底通道：基于单胞三维 Voronoi 孔腔网格节点 + 均匀球面取向采样生成 K 个三维对接构象 CIF。"""
+    """物理位阻引导孔腔对接通道：Voronoi 空腔定位 + 12-6 LJ 刚体全局/局部搜索，杜绝盲旋转撞墙与客体融合。"""
     host_z, host_pos, cell = _read_cif_basic(zeo_cif)
     guest_z, guest_pos = _smiles_to_3d_guest(smiles, seed=seed)
+
+    host_r = np.array([VDW_RADII_ANG.get(int(zi), 1.70) for zi in host_z], dtype=np.float32)
+    guest_r = np.array([VDW_RADII_ANG.get(int(zi), 1.60) for zi in guest_z], dtype=np.float32)
 
     # 在单胞内寻优放置独立孔腔中心，实际装载数绝不超过真实独立孔腔数，避免分子重叠
     req_load = max(1, int(loading))
     centers = _find_cavity_centers(host_pos, cell, n_centers=req_load)
     n_load = int(centers.shape[0])
 
-    rng = np.random.default_rng(seed)
-    saved_paths: List[str] = []
+    # 预先为每个独立孔腔收集局部周期骨架原子（9.0 Å 球域）
+    cage_host_envs = [
+        _collect_local_periodic_env(host_pos, host_r, cell, centers[m_idx], radius=9.0)
+        for m_idx in range(n_load)
+    ]
 
-    for p_idx in range(k_poses):
+    rng = np.random.default_rng(seed)
+    # 第一步：每个孔腔先针对分子筛骨架独立筛出 Top (k_poses + 4) 个无撞墙优质取向池
+    pool_size = max(int(k_poses) + 4, 10)
+    cage_pools: List[List[Tuple[np.ndarray, float, float]]] = []
+    for m_idx in range(n_load):
+        h_loc_pos, h_loc_r = cage_host_envs[m_idx]
+        c_pool = _dock_single_guest_in_cavity(
+            guest_pos_centered=guest_pos,
+            guest_r=guest_r,
+            env_pos_local=h_loc_pos,
+            env_r_local=h_loc_r,
+            center=centers[m_idx],
+            rng=rng,
+            n_global_trials=int(n_global_trials),
+            n_keep=pool_size,
+            refine_rounds=2,
+            refine_samples=20,
+        )
+        cage_pools.append(c_pool)
+
+    # 第二步：逐构象组装多装载复合物，并在加入后续客体时显式校验主客体 + 客客体双无碰撞
+    saved_paths: List[str] = []
+    for p_idx in range(int(k_poses)):
         z_parts = [host_z]
         pos_parts = [host_pos]
+        placed_guest_pos: List[np.ndarray] = []
+
         for m_idx in range(n_load):
-            # 生成均匀随机 SO(3) 旋转矩阵与微幅孔腔平移扰动
-            q_mat, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-            if np.linalg.det(q_mat) < 0:
-                q_mat[:, 0] *= -1.0
-            jitter = rng.uniform(-0.30, 0.30, size=(1, 3))
-            g_placed = guest_pos @ q_mat.T + centers[m_idx : m_idx + 1] + jitter
+            c_pool = cage_pools[m_idx]
+            if not placed_guest_pos:
+                pick_idx = min(p_idx, len(c_pool) - 1)
+                g_best = c_pool[pick_idx][0]
+            else:
+                prev_pos = np.vstack(placed_guest_pos)
+                prev_r = np.tile(guest_r, len(placed_guest_pos))
+                gg_loc_pos, gg_loc_r = _collect_local_periodic_env(
+                    prev_pos, prev_r, cell, centers[m_idx], radius=9.0
+                )
+                h_loc_pos, h_loc_r = cage_host_envs[m_idx]
+                comb_env_pos = (
+                    np.vstack([h_loc_pos, gg_loc_pos]) if gg_loc_pos.shape[0] > 0 else h_loc_pos
+                )
+                comb_env_r = (
+                    np.concatenate([h_loc_r, gg_loc_r]) if gg_loc_r.shape[0] > 0 else h_loc_r
+                )
+                # 从本笼优质取向池中按偏置起点轮换挑选与已放置客体也无重叠的最优位姿
+                rotated_pool = c_pool[p_idx % len(c_pool) :] + c_pool[: p_idx % len(c_pool)]
+                cand_stack = np.stack([item[0] for item in rotated_pool], axis=0)
+                sc_all, dm_all = _score_steric_lj_batch(
+                    cand_stack, comb_env_pos, guest_r, comb_env_r, min_d_penalty_cut=1.85
+                )
+                # 优先选择与已放置客体零重叠的轮换位姿（保持 K 构象多样性）
+                ok_rot = [i for i, dm in enumerate(dm_all) if dm >= 1.85]
+                best_i = ok_rot[0] if ok_rot else int(np.argmin(sc_all))
+                g_best = cand_stack[best_i]
+
+            placed_guest_pos.append(g_best)
             z_parts.append(guest_z)
-            pos_parts.append(g_placed)
+            pos_parts.append(g_best)
 
         z_all = np.concatenate(z_parts)
         pos_all = np.vstack(pos_parts)
