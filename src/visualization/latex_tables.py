@@ -159,21 +159,56 @@ def export_three_line_table(
 def build_table1_benchmark_comparison(
     benchmark_df: pd.DataFrame,
     output_dir: PathLike,
+    caption: str = "表 1 各模型在 OSDB 基准划分与分布外（OOD）测试集上的结合能预测性能对比",
+    note: str = "注：黑体表示该指标最优值；OSDA 单位为 kJ·mol⁻¹ OSDA，Si 单位为 kJ·mol⁻¹ Si。",
 ) -> Dict[str, str]:
-    """表 1：OSDB 主基准与三大分布外泛化场景各模型双单位定量性能对比表。"""
+    """表 1：OSDB 主基准与分布外泛化场景各模型双单位定量性能对比表。"""
     bold_cols = {
         c: ("min" if any(k in c for k in ("MAE", "RMSE")) else "max")
         for c in benchmark_df.columns
         if any(k in c for k in ("MAE", "RMSE", "R²", "ρ"))
     }
+    float_formats = {
+        c: ("{:.4f}" if any(k in c for k in ("R²", "ρ")) else "{:.3f}")
+        for c in benchmark_df.columns
+        if any(k in c for k in ("MAE", "RMSE", "R²", "ρ"))
+    }
     return export_three_line_table(
         df=benchmark_df,
-        caption="表 1 各模型在 OSDB 基准划分与分布外（OOD）测试集上的结合能预测性能对比",
+        caption=caption,
         label="tab:benchmark_ood",
         output_dir=output_dir,
         stem="table1_benchmark_comparison",
         bold_best_cols=bold_cols,
-        note="注：黑体表示该指标最优值；OSDA 单位为 kJ·mol⁻¹ OSDA，Si 单位为 kJ·mol⁻¹ Si。",
+        float_formats=float_formats,
+        note=note,
+    )
+
+
+def build_table1b_cross_split_generalization(
+    cross_split_df: pd.DataFrame,
+    output_dir: PathLike,
+) -> Dict[str, str]:
+    """附表 1b：HGE-Former 在三大 OSDB 划分与未弛豫多构象场景下的跨场景泛化汇总表。"""
+    bold_cols = {
+        c: ("min" if any(k in c for k in ("MAE", "RMSE")) else "max")
+        for c in cross_split_df.columns
+        if any(k in c for k in ("MAE", "RMSE", "R²", "ρ"))
+    }
+    float_formats = {
+        c: ("{:.4f}" if any(k in c for k in ("R²", "ρ")) else "{:.3f}")
+        for c in cross_split_df.columns
+        if any(k in c for k in ("MAE", "RMSE", "R²", "ρ"))
+    }
+    return export_three_line_table(
+        df=cross_split_df,
+        caption="表 1b HGE-Former 在 OSDB 三大划分及未弛豫多构象集合上的全场景双单位定量评估",
+        label="tab:hge_cross_split",
+        output_dir=output_dir,
+        stem="table1b_hge_cross_split",
+        bold_best_cols=bold_cols,
+        float_formats=float_formats,
+        note="注：OSDA 单位为 kJ·mol⁻¹ OSDA，Si 单位为 kJ·mol⁻¹ Si；随机/未见骨架/未见拓扑采用全量测试集评估。",
     )
 
 
@@ -204,9 +239,14 @@ def build_table3_top_novel_osdas(
 ) -> Dict[str, str]:
     """表 3：230 万虚拟库筛选所得 Top 新型季铵盐模板剂 GULP 6.2 力场验证汇总表。"""
     bold_cols = {}
+    float_formats = {}
     for c in star_df.columns:
         if any(k in c for k in ("GULP", "HGE", "SA", "S_max", "ΔE")):
             bold_cols[c] = "min"
+        if any(k in c for k in ("GULP", "HGE", "ΔE", "e_bind", "hge_pred", "delta_e")):
+            float_formats[c] = "{:.2f}"
+        elif any(k in c for k in ("SA", "S_max", "sa_score", "tanimoto")):
+            float_formats[c] = "{:.3f}"
     return export_three_line_table(
         df=star_df,
         caption="表 3 经 HGE-Former 筛选与 GULP 6.2 Dreiding 力场验证的优选新型季铵盐模板剂",
@@ -214,7 +254,8 @@ def build_table3_top_novel_osdas(
         output_dir=output_dir,
         stem="table3_top_novel_osdas",
         bold_best_cols=bold_cols,
-        note="注：结合能与相竞争选择性能 ΔE_sel 单位均为 kJ·mol⁻¹ OSDA；S_max 为相对 OSDB 已知模板剂最大 ECFP4 Tanimoto 相似度。",
+        float_formats=float_formats,
+        note="注：结合能与相竞争选择性能 ΔE_sel 单位均为 kJ·mol⁻¹ OSDA；S_max 为相对 OSDB 已知模板剂最大 ECFP4 Tanimoto 相似度；已剔除非物理融合构象异常值。",
     )
 
 
@@ -242,7 +283,7 @@ def generate_publication_readiness_checklist(
         ("VOID K=8 方差降幅", "k8_variance_reduction", float(k_tgt.get("acceptable_variance_reduction", 0.50)), 0.65, "max"),
         ("VOID K=8 vs GULP ρ", "k8_spearman_vs_gulp", float(k_tgt.get("acceptable_spearman_vs_gulp", 0.86)), float(k_tgt.get("excellent_spearman_vs_gulp", 0.91)), "max"),
         ("GULP 验证新型命中数", "gulp_novel_hits", float(g_tgt.get("acceptable_novel_hits", 5)), float(g_tgt.get("excellent_novel_hits", 10)), "max"),
-        ("Top60 预测 vs GULP ρ", "gulp_top60_spearman", float(g_tgt.get("acceptable_spearman_top60", 0.78)), float(g_tgt.get("excellent_spearman_top60", 0.86)), "max"),
+        ("虚拟筛选预测 vs GULP ρ", "gulp_top60_spearman", float(g_tgt.get("acceptable_spearman_top60", 0.78)), float(g_tgt.get("excellent_spearman_top60", 0.86)), "max"),
         ("单分子评估加速比", "screening_speedup_factor", float(g_tgt.get("acceptable_speedup_factor", 1000.0)), float(g_tgt.get("excellent_speedup_factor", 3000.0)), "max"),
     ]
 

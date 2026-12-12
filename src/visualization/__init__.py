@@ -11,6 +11,7 @@ from .font_config import (
 )
 from .latex_tables import (
     build_table1_benchmark_comparison,
+    build_table1b_cross_split_generalization,
     build_table2_ablation_study,
     build_table3_top_novel_osdas,
     export_three_line_table,
@@ -36,6 +37,7 @@ __all__ = [
     "save_publication_figure",
     "export_three_line_table",
     "build_table1_benchmark_comparison",
+    "build_table1b_cross_split_generalization",
     "build_table2_ablation_study",
     "build_table3_top_novel_osdas",
     "generate_publication_readiness_checklist",

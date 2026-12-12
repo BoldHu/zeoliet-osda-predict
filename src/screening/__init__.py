@@ -18,7 +18,9 @@ from .stage2_void_runner import (
     select_pareto_top_candidates,
 )
 from .stage3_gulp_verifier import (
+    filter_physically_valid_gulp_df,
     run_stage3_gulp_verification,
+    run_stage3_stratified_calibration,
     summarize_gulp_verification,
 )
 
@@ -36,6 +38,8 @@ __all__ = [
     "run_stage2a_cpu_docking_and_graphs",
     "run_stage2b_gpu_inference_and_pareto",
     "run_stage2_screening",
+    "filter_physically_valid_gulp_df",
     "summarize_gulp_verification",
     "run_stage3_gulp_verification",
+    "run_stage3_stratified_calibration",
 ]

@@ -84,9 +84,9 @@ if command -v apt-get >/dev/null 2>&1; then
     apt-get install -y -qq fontconfig fonts-noto-cjk fonts-liberation >/dev/null 2>&1 || true
 fi
 
-# 若系统包未提供 Noto Serif CJK SC，直接从官方 Noto CJK 仓库下载 Regular 与 Bold OTF
-if ! fc-list 2>/dev/null | grep -qi "Noto Serif CJK SC"; then
-    echo "[ZeoHGE] 系统未检测到 Noto Serif CJK SC，正在下载开源字体文件至 ${FONT_DIR}..."
+# 直接确保独立简体思源宋体 OTF 存在（系统 fonts-noto-cjk 的 .ttc 集合文件会被 Matplotlib 仅索引至 0 号 JP 字面）
+if [ ! -s "${FONT_DIR}/NotoSerifCJKsc-Regular.otf" ]; then
+    echo "[ZeoHGE] 正在下载独立简体思源宋体 NotoSerifCJKsc OTF 至 ${FONT_DIR}..."
     NOTO_BASE="https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese"
     curl -fsSL "${NOTO_BASE}/NotoSerifCJKsc-Regular.otf" -o "${FONT_DIR}/NotoSerifCJKsc-Regular.otf" || true
     curl -fsSL "${NOTO_BASE}/NotoSerifCJKsc-Bold.otf" -o "${FONT_DIR}/NotoSerifCJKsc-Bold.otf" || true

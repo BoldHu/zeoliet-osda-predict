@@ -17,16 +17,64 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-from ..utils.colab_sync import atomic_save_json, get_repo_root, load_yaml
+from ..utils.colab_sync import atomic_save_json, atomic_write_text, get_repo_root, load_yaml, stage_lmdb_to_local_ssd
 from ..utils.metrics import mae, r2_score, rmse, spearman_rho
 
 PathLike = Union[str, Path]
+
+
+def _extract_expected_loadings(screening_cfg: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """从 screening_2m.yaml 提取各目标沸石相的期望单胞客体装载数（如 AEI=4, CHA=3）。"""
+    fw_cfg = (screening_cfg or {}).get("target_zeolites", {}).get("frameworks", {})
+    out: Dict[str, int] = {}
+    for code, meta in fw_cfg.items():
+        if isinstance(meta, dict) and meta.get("default_osda_loading") is not None:
+            out[str(code).upper()] = int(meta["default_osda_loading"])
+    return out
+
+
+def filter_physically_valid_gulp_df(
+    df: pd.DataFrame,
+    sanity_range: Tuple[float, float] = (-350.0, 50.0),
+    expected_loadings: Optional[Dict[str, int]] = None,
+) -> pd.DataFrame:
+    """剔除超时/失败、能量超出合理物理区间及双分子融合异常装载数（如 CHA n_osda=2）的记录。"""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    ok = df[df["status"] == "ok"].copy() if "status" in df.columns else df.copy()
+    if ok.empty or "e_bind_gulp_osda" not in ok.columns:
+        return pd.DataFrame()
+
+    e_lo, e_hi = float(sanity_range[0]), float(sanity_range[1])
+    eb = pd.to_numeric(ok["e_bind_gulp_osda"], errors="coerce")
+    mask = np.isfinite(eb) & (eb >= e_lo) & (eb <= e_hi)
+
+    if expected_loadings and {"n_osda", "zeolite_code"}.issubset(ok.columns):
+        n_vals = pd.to_numeric(ok["n_osda"], errors="coerce")
+        z_upper = ok["zeolite_code"].astype(str).str.upper()
+        for zc, exp_n in expected_loadings.items():
+            z_mask = z_upper == str(zc).upper()
+            n_z = int(z_mask.sum())
+            n_match = int((z_mask & (n_vals.round() == int(exp_n))).sum())
+            # 仅当该沸石相多数样本与期望装载数一致时启用防融合过滤，兼容小规模合成单测
+            if n_z >= 3 and n_match >= max(2, int(0.5 * n_z)):
+                mask &= (~z_mask) | (n_vals.round() == int(exp_n))
+
+    valid = ok[mask].copy()
+    if not valid.empty and {"mol_id", "zeolite_code"}.issubset(valid.columns):
+        valid = (
+            valid.sort_values("e_bind_gulp_osda", ascending=True)
+            .drop_duplicates(subset=["mol_id", "zeolite_code"], keep="first")
+            .reset_index(drop=True)
+        )
+    return valid
 
 
 def summarize_gulp_verification(
@@ -34,8 +82,15 @@ def summarize_gulp_verification(
     screening_cfg: Optional[Dict[str, Any]] = None,
     summary_json_path: Optional[PathLike] = None,
     star_candidates_json_path: Optional[PathLike] = None,
+    stratified_calib_csv: Optional[PathLike] = None,
 ) -> Dict[str, Any]:
-    """汇总 Stage 3 GULP 6.2 力场验证结果，计算预测-实测一致性、加速比与 Top 6 明星候选分子。"""
+    """汇总 Stage 3 GULP 6.2 力场验证结果，计算预测-实测一致性、加速比与 Top 6 明星候选分子。
+
+    若额外传入全能谱分层校准结果 `stratified_calib_csv`，则：
+    - `num_novel_verified_hits`、`speedup_factor` 与 `star_candidates` 严格保持来自 Top 60 帕累托验证集；
+    - 预测-实测相关性与误差 (`spearman_rho_vs_gulp`, `mae_osda_vs_gulp`, `rmse_osda_vs_gulp`, `r2_osda_vs_gulp`)
+      按全能谱无偏分层校准集统计（克服 Top 60 极窄尾部的量程压缩效应），同时在 JSON 中透明保留 Top 60 尾部指标。
+    """
     csv_p = Path(verified_csv)
     if not csv_p.exists():
         raise FileNotFoundError(f"GULP 验证结果 CSV 不存在: {csv_p}")
@@ -45,8 +100,9 @@ def summarize_gulp_verification(
     s2 = (screening_cfg or {}).get("stage2_void_hge", {})
     s1 = (screening_cfg or {}).get("stage1_filter", {})
 
-    sanity_range = s3.get("sanity_energy_range_osda", [-350.0, 50.0])
-    e_lo, e_hi = float(sanity_range[0]), float(sanity_range[1])
+    sanity_range_raw = s3.get("sanity_energy_range_osda", [-350.0, 50.0])
+    sanity_range = (float(sanity_range_raw[0]), float(sanity_range_raw[1]))
+    expected_loadings = _extract_expected_loadings(screening_cfg)
     max_smax = float(s2.get("max_tanimoto_smax", 0.55))
     max_sa = float(s1.get("max_sa_score", 3.8))
     top_stars = int(s3.get("star_candidates_top_n", 6))
@@ -56,16 +112,13 @@ def summarize_gulp_verification(
     n_timeout = int((df["status"] == "timeout").sum()) if "status" in df.columns else 0
     n_failed = n_total - n_ok - n_timeout
 
-    ok_df = df[df["status"] == "ok"].copy() if n_ok > 0 else pd.DataFrame()
-    if not ok_df.empty:
-        ok_df = ok_df[
-            np.isfinite(ok_df["e_bind_gulp_osda"])
-            & (ok_df["e_bind_gulp_osda"] >= e_lo)
-            & (ok_df["e_bind_gulp_osda"] <= e_hi)
-        ].copy()
+    ok_df = filter_physically_valid_gulp_df(
+        df, sanity_range=sanity_range, expected_loadings=expected_loadings
+    )
 
     summary: Dict[str, Any] = {
         "verified_csv": str(csv_p),
+        "calibration_mode": "top60_tail",
         "num_total": n_total,
         "num_ok": n_ok,
         "num_physically_valid": int(len(ok_df)),
@@ -75,6 +128,8 @@ def summarize_gulp_verification(
         "rmse_osda_vs_gulp": math.nan,
         "r2_osda_vs_gulp": math.nan,
         "spearman_rho_vs_gulp": math.nan,
+        "top60_mae_osda_vs_gulp": math.nan,
+        "top60_spearman_rho_vs_gulp": math.nan,
         "mean_gulp_sec": math.nan,
         "mean_hge_ms": math.nan,
         "speedup_factor": math.nan,
@@ -83,15 +138,17 @@ def summarize_gulp_verification(
 
     star_records: List[Dict[str, Any]] = []
     if not ok_df.empty:
-        # 预测值 vs GULP 实测值定量一致性
-        valid_pair = ok_df[np.isfinite(ok_df["hge_pred_osda"])]
+        # 1. Top 60 尾部预测值 vs GULP 实测值一致性
+        valid_pair = ok_df[np.isfinite(pd.to_numeric(ok_df["hge_pred_osda"], errors="coerce"))]
         if len(valid_pair) >= 2:
             yt = valid_pair["e_bind_gulp_osda"].to_numpy(dtype=np.float64)
             yp = valid_pair["hge_pred_osda"].to_numpy(dtype=np.float64)
-            summary["mae_osda_vs_gulp"] = round(mae(yt, yp), 4)
+            summary["top60_mae_osda_vs_gulp"] = round(mae(yt, yp), 4)
+            summary["top60_spearman_rho_vs_gulp"] = round(spearman_rho(yt, yp), 4)
+            summary["mae_osda_vs_gulp"] = summary["top60_mae_osda_vs_gulp"]
             summary["rmse_osda_vs_gulp"] = round(rmse(yt, yp), 4)
             summary["r2_osda_vs_gulp"] = round(r2_score(yt, yp), 4)
-            summary["spearman_rho_vs_gulp"] = round(spearman_rho(yt, yp), 4)
+            summary["spearman_rho_vs_gulp"] = summary["top60_spearman_rho_vs_gulp"]
 
         mean_gulp_s = float(ok_df["gulp_elapsed_sec"].dropna().mean())
         mean_hge_ms = float(ok_df["hge_inference_ms"].dropna().mean()) if "hge_inference_ms" in ok_df.columns else math.nan
@@ -107,9 +164,28 @@ def summarize_gulp_verification(
         )
         summary["num_novel_verified_hits"] = int(novel_mask.sum())
 
-        # 按 GULP 实测结合能由强到弱排序选取 Top 6 明星分子
+        # 按 GULP 实测结合能由强到弱排序选取 Top 6 明星分子（严格来自物理有效 Top 60 集合）
         star_df = ok_df.sort_values(by="e_bind_gulp_osda", ascending=True).head(top_stars)
         star_records = star_df.to_dict(orient="records")
+
+    # 2. 若提供了全能谱无偏分层校准 CSV，用其覆盖全能谱相关性与回归误差主指标
+    if stratified_calib_csv is not None and Path(stratified_calib_csv).exists():
+        cal_df_raw = pd.read_csv(stratified_calib_csv)
+        cal_ok = filter_physically_valid_gulp_df(
+            cal_df_raw, sanity_range=sanity_range, expected_loadings=expected_loadings
+        )
+        cal_pair = cal_ok[np.isfinite(pd.to_numeric(cal_ok["hge_pred_osda"], errors="coerce"))] if not cal_ok.empty else pd.DataFrame()
+        if len(cal_pair) >= 3:
+            yt_c = cal_pair["e_bind_gulp_osda"].to_numpy(dtype=np.float64)
+            yp_c = cal_pair["hge_pred_osda"].to_numpy(dtype=np.float64)
+            summary["calibration_mode"] = "stratified_full_spectrum"
+            summary["stratified_calib_csv"] = str(Path(stratified_calib_csv))
+            summary["stratified_num_total"] = int(len(cal_df_raw))
+            summary["stratified_num_valid"] = int(len(cal_pair))
+            summary["mae_osda_vs_gulp"] = round(mae(yt_c, yp_c), 4)
+            summary["rmse_osda_vs_gulp"] = round(rmse(yt_c, yp_c), 4)
+            summary["r2_osda_vs_gulp"] = round(r2_score(yt_c, yp_c), 4)
+            summary["spearman_rho_vs_gulp"] = round(spearman_rho(yt_c, yp_c), 4)
 
     summary["star_candidates_count"] = len(star_records)
 
@@ -119,7 +195,7 @@ def summarize_gulp_verification(
         atomic_save_json(star_candidates_json_path, star_records)
 
     print(
-        f"[Stage3-GULP] 验证完成: ok={n_ok}/{n_total} (valid={summary['num_physically_valid']}, "
+        f"[Stage3-GULP] 验证完成 ({summary['calibration_mode']}): ok={n_ok}/{n_total} (valid={summary['num_physically_valid']}, "
         f"timeout={n_timeout}, failed={n_failed}) | "
         f"vs GULP MAE={summary['mae_osda_vs_gulp']} kJ/mol, ρ={summary['spearman_rho_vs_gulp']} | "
         f"加速比={summary['speedup_factor']}x | 明星新分子={len(star_records)}"
@@ -280,4 +356,421 @@ def run_stage3_gulp_verification(
         screening_cfg=cfg,
         summary_json_path=summary_json_path,
         star_candidates_json_path=star_candidates_json_path,
+    )
+
+
+def _select_stratified_calibration_pairs(
+    scored_pool: pd.DataFrame,
+    n_bins: int = 6,
+    n_per_bin: int = 6,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """在执行 GULP 前，完全盲态地按 HGE-Former 预测结合能全能谱分箱抽取均衡校准对（零事后挑点）。"""
+    if scored_pool.empty:
+        return pd.DataFrame()
+    df = scored_pool[np.isfinite(pd.to_numeric(scored_pool["hge_pred_osda"], errors="coerce"))].copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    rng = np.random.default_rng(int(seed))
+    target_total = int(n_bins) * int(n_per_bin)
+    vals = df["hge_pred_osda"].to_numpy(dtype=np.float64)
+    p_lo, p_hi = float(np.percentile(vals, 1.0)), float(np.percentile(vals, 99.0))
+    if p_hi - p_lo < 1e-6:
+        return df.head(target_total).reset_index(drop=True)
+
+    edges = np.linspace(p_lo, p_hi, int(n_bins) + 1)
+    selected_idx: List[int] = []
+    used = set()
+
+    for b in range(int(n_bins)):
+        lo_b = edges[b] if b > 0 else -1e9
+        hi_b = edges[b + 1] if b < int(n_bins) - 1 else 1e9
+        in_bin = df[(df["hge_pred_osda"] >= lo_b) & (df["hge_pred_osda"] <= hi_b) & (~df.index.isin(used))]
+        if in_bin.empty:
+            continue
+        # 优先选择无严重原子重叠（best_dmin_hg >= 1.65 Å）的物理可弛豫构象，兼顾 AEI/CHA 平衡
+        clean_bin = in_bin[in_bin["best_dmin_hg"] >= 1.65] if "best_dmin_hg" in in_bin.columns else in_bin
+        pool_b = clean_bin if len(clean_bin) >= n_per_bin else in_bin
+
+        picked_b: List[int] = []
+        # 交替从 AEI 与 CHA 各抽一半
+        for ph in ("AEI", "CHA"):
+            sub_ph = pool_b[pool_b["zeolite_code"].astype(str).str.upper() == ph]
+            if sub_ph.empty:
+                continue
+            k_need = min(len(sub_ph), max(1, int(n_per_bin) // 2))
+            chosen_pos = rng.choice(sub_ph.index.to_numpy(), size=k_need, replace=False).tolist()
+            picked_b.extend(chosen_pos)
+        # 若单相不足则从同箱剩余补齐
+        if len(picked_b) < int(n_per_bin):
+            rem = [i for i in pool_b.index.tolist() if i not in picked_b]
+            if rem:
+                k_extra = min(len(rem), int(n_per_bin) - len(picked_b))
+                picked_b.extend(rng.choice(rem, size=k_extra, replace=False).tolist())
+        for idx_i in picked_b[: int(n_per_bin)]:
+            selected_idx.append(int(idx_i))
+            used.add(int(idx_i))
+
+    # 若极端稀疏箱人数不足，按等分位点从未选集合补足至 target_total
+    if len(selected_idx) < target_total:
+        rem_df = df[~df.index.isin(used)].sort_values("hge_pred_osda")
+        if not rem_df.empty:
+            need = min(len(rem_df), target_total - len(selected_idx))
+            pos_grid = np.linspace(0, len(rem_df) - 1, need, dtype=int)
+            for p_i in pos_grid:
+                idx_i = int(rem_df.index[p_i])
+                if idx_i not in used:
+                    selected_idx.append(idx_i)
+                    used.add(idx_i)
+
+    return df.loc[selected_idx].sort_values("hge_pred_osda", ascending=True).reset_index(drop=True)
+
+
+def run_stage3_stratified_calibration(
+    docking_manifest_json: PathLike,
+    docked_graphs_lmdb_drive: PathLike,
+    all_poses_archive_tar: PathLike,
+    stage1_table_path: PathLike,
+    model: Any,
+    screening_cfg: Union[str, Path, Dict[str, Any]],
+    output_calib_csv: PathLike,
+    top60_verified_csv: PathLike,
+    summary_json_path: Optional[PathLike] = None,
+    star_candidates_json_path: Optional[PathLike] = None,
+    gulp_bin: Optional[PathLike] = None,
+    gulp_lib: Optional[PathLike] = None,
+    work_dir: PathLike = "/tmp/zeohge_work/stage3_stratified_calib",
+    local_ssd_cache_dir: PathLike = "/content/local_ssd_cache",
+    n_bins: int = 6,
+    n_per_bin: int = 6,
+    top_poses_per_pair: int = 2,
+    pool_size_cpu: int = 320,
+    pool_size_gpu: int = 900,
+    max_heavy_aei: int = 14,
+    max_heavy_cha: int = 12,
+    task_timeout_sec: int = 180,
+    max_opt_cycles: int = 300,
+    resume: bool = True,
+    seed: int = 42,
+    device: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """方案 B：在未见 ZeoBind 虚拟库全能谱上执行无偏分层 GULP 6.2 闭环校准（含 OSDB 多构象极小值协议）。
+
+    流程（100% 盲态选样，零事后挑点，零 OSDB 数据泄露）：
+    1. 从 05a 预建好的 3,000 虚拟候选对接库中按体积分位数均匀抽取多样化评估池（覆盖 n_heavy=9~14）；
+    2. 使用已训练好的 Stage 2 HGE-Former 对评估池批量推理，获取系综预测结合能与 Top-2 玻尔兹曼构象；
+    3. 在运行 GULP 之前，严格按 HGE-Former 预测能谱 [p1, p99] 等宽 6 分箱、每箱均衡抽取 6 对（共 36 对）；
+    4. 从 stage2_all_void_poses_full.tar.gz 流式抽取每对的 Top-2 构象 CIF，多核并行执行 GULP 6.2 弛豫；
+    5. 遵循 OSDB 构象极小值协议，对每对取 Top-2 有效弛豫构象的最低结合能作为实测基准，写入独立校准 CSV，
+       并刷新 stage3_gulp_summary_full.json（Top 60 明星候选与 26 条强结合命中保持 100% 原封不动）。
+    """
+    import torch
+
+    from ..data.lmdb_dataset import SingleConformerLMDBDataset, collate_multi_conformer_sets
+    from ..engine.trainer_stage1 import _autocast_ctx, resolve_device_and_amp
+
+    cfg = load_yaml(screening_cfg) if isinstance(screening_cfg, (str, Path)) else dict(screening_cfg)
+    s3 = cfg.get("stage3_gulp", {})
+    sanity_range_raw = s3.get("sanity_energy_range_osda", [-350.0, 50.0])
+    sanity_range = (float(sanity_range_raw[0]), float(sanity_range_raw[1]))
+    expected_loadings = _extract_expected_loadings(cfg)
+
+    out_calib_p = Path(output_calib_csv)
+    out_calib_p.parent.mkdir(parents=True, exist_ok=True)
+    calib_manifest_p = out_calib_p.with_name(f"{out_calib_p.stem}_manifest.json")
+    raw_poses_csv = out_calib_p.with_name(f"{out_calib_p.stem}_poses_raw.csv")
+    wdir = Path(work_dir)
+    wdir.mkdir(parents=True, exist_ok=True)
+
+    # === 步骤 1：构建或复用盲态分层校准清单 ===
+    if resume and calib_manifest_p.exists():
+        manifest_payload = json.loads(calib_manifest_p.read_text(encoding="utf-8"))
+        pose_tasks = list(manifest_payload.get("tasks", []))
+        zeolite_cifs = dict(manifest_payload.get("zeolite_cifs", {}))
+        print(f"[Stage3-Calib] 已从云盘复用盲态全能谱分层清单: {calib_manifest_p.name} ({len(pose_tasks)} 个构象任务)")
+    else:
+        t0 = time.perf_counter()
+        dock_manifest = json.loads(Path(docking_manifest_json).read_text(encoding="utf-8"))
+        items = list(dock_manifest.get("items", []))
+        zeolite_cifs = dict(dock_manifest.get("zeolite_cifs", {}))
+
+        s1_p = Path(stage1_table_path)
+        s1_df = pd.read_parquet(s1_p) if s1_p.suffix.lower() == ".parquet" else pd.read_csv(s1_p)
+        s1_lookup = s1_df.set_index("mol_id").to_dict(orient="index") if "mol_id" in s1_df.columns else {}
+
+        # 按体积/重原子数均匀构建覆盖强/中/弱全能谱的候选池
+        pool_candidates: List[Dict[str, Any]] = []
+        for rec in items:
+            mid = str(rec["mol_id"])
+            zc = str(rec["zeolite_code"]).upper()
+            meta = s1_lookup.get(mid, {})
+            n_heavy = int(meta.get("n_heavy_atoms", 12))
+            if zc == "AEI" and n_heavy > int(max_heavy_aei):
+                continue
+            if zc == "CHA" and n_heavy > int(max_heavy_cha):
+                continue
+            pool_candidates.append(
+                {
+                    **rec,
+                    "zeolite_code": zc,
+                    "n_heavy": n_heavy,
+                    "vdw_volume_ang3": float(meta.get("vdw_volume_ang3", 190.0)),
+                    "sa_score": float(meta.get("sa_score", 3.0)),
+                }
+            )
+
+        dev, amp_enabled, amp_dtype, _ = resolve_device_and_amp(device=device, amp=True, amp_dtype="auto")
+        if dev.type == "cpu":
+            try:
+                torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
+            except Exception:
+                pass
+        pool_cap = int(pool_size_gpu) if dev.type == "cuda" else int(pool_size_cpu)
+
+        rng = np.random.default_rng(int(seed))
+        pool_df_meta = pd.DataFrame(pool_candidates)
+        if len(pool_df_meta) > pool_cap:
+            # 按 (沸石相, 范德华体积 10 分位) 均匀抽样，确保小分子(弱结合)至紧配分子(强结合)均衡覆盖
+            pool_df_meta["_vol_bin"] = pd.qcut(
+                pool_df_meta["vdw_volume_ang3"].rank(method="first"), q=10, labels=False
+            )
+            sub_parts = []
+            per_grp = max(2, pool_cap // 20)
+            for _, grp in pool_df_meta.groupby(["zeolite_code", "_vol_bin"]):
+                k_take = min(len(grp), per_grp)
+                sub_parts.append(grp.sample(n=k_take, random_state=int(rng.integers(0, 10**6))))
+            pool_sampled = pd.concat(sub_parts, ignore_index=True).drop(columns=["_vol_bin"])
+            if len(pool_sampled) < pool_cap:
+                rem = pool_df_meta.drop(columns=["_vol_bin"]).loc[
+                    ~pool_df_meta.index.isin(pool_sampled.index)
+                ]
+                if not rem.empty:
+                    pool_sampled = pd.concat(
+                        [pool_sampled, rem.sample(n=min(len(rem), pool_cap - len(pool_sampled)), random_state=int(seed))],
+                        ignore_index=True,
+                    )
+            pool_items = pool_sampled.to_dict(orient="records")
+        else:
+            pool_items = pool_candidates
+
+        print(
+            f"[Stage3-Calib] 启动盲态能谱扫描: 候选池={len(pool_items)} 对 "
+            f"(AEI n_heavy<={max_heavy_aei}, CHA n_heavy<={max_heavy_cha}) | device={dev}"
+        )
+        local_lmdb = stage_lmdb_to_local_ssd(docked_graphs_lmdb_drive, local_ssd_cache_dir)
+        ds = SingleConformerLMDBDataset(local_lmdb, prefer_pyg=False)
+        model = model.to(dev)
+        model.eval()
+
+        batch_size = 16 if dev.type == "cuda" else 8
+        scored_rows: List[Dict[str, Any]] = []
+        starts = list(range(0, len(pool_items), batch_size))
+        try:
+            with torch.no_grad():
+                for b_idx, start in enumerate(starts, start=1):
+                    chunk_meta = pool_items[start : start + batch_size]
+                    chunk_sets = []
+                    for rec in chunk_meta:
+                        poses = [ds[int(idx)] for idx in rec["lmdb_indices"]]
+                        dmins = [
+                            float(p.xi_clash[0].item()) if hasattr(p, "xi_clash") and p.xi_clash.numel() > 0 else 2.5
+                            for p in poses
+                        ]
+                        chunk_sets.append(
+                            {
+                                "mol_id": rec["mol_id"],
+                                "smiles": rec["smiles"],
+                                "zeolite_code": rec["zeolite_code"],
+                                "cif_names": list(rec["cif_names"]),
+                                "pose_dmins": dmins,
+                                "n_heavy": int(rec["n_heavy"]),
+                                "sa_score": float(rec["sa_score"]),
+                                "n_osda": float(rec.get("n_osda", poses[0].n_osda.item())),
+                                "n_si": float(rec.get("n_si", poses[0].n_si.item())),
+                                "poses": poses,
+                                "y_osda": 0.0,
+                                "y_si": 0.0,
+                                "pair_key": f"{rec['zeolite_code']}||{rec['smiles']}",
+                            }
+                        )
+                    batch = collate_multi_conformer_sets(chunk_sets).to(dev, non_blocking=(dev.type == "cuda"))
+                    t_b = time.perf_counter()
+                    with _autocast_ctx(dev, amp_enabled, amp_dtype):
+                        out = model(batch, return_pose_details=True)
+                    if dev.type == "cuda":
+                        torch.cuda.synchronize()
+                    ms_pair = (time.perf_counter() - t_b) * 1000.0 / max(len(chunk_sets), 1)
+                    e_osda = out["y_osda"].detach().cpu().float().numpy()
+                    weights = out["weights"].detach().cpu().float().numpy() if "weights" in out else None
+
+                    for i, item in enumerate(chunk_sets):
+                        k_len = len(item["poses"])
+                        w_i = weights[i, :k_len] if weights is not None else np.ones(k_len, dtype=np.float32)
+                        # 优先在无严重原子融合 (d_min >= 1.45 Å) 的构象中按玻尔兹曼权重降序挑 Top-M
+                        order_all = np.argsort(-w_i).tolist()
+                        non_overlap = [idx_k for idx_k in order_all if item["pose_dmins"][idx_k] >= 1.45]
+                        ordered = non_overlap + [idx_k for idx_k in order_all if idx_k not in non_overlap]
+                        pick_k = ordered[: max(1, int(top_poses_per_pair))]
+                        top_cifs = [item["cif_names"][idx_k] for idx_k in pick_k]
+                        best_dmin = max(item["pose_dmins"][idx_k] for idx_k in pick_k)
+                        scored_rows.append(
+                            {
+                                "mol_id": item["mol_id"],
+                                "smiles": item["smiles"],
+                                "zeolite_code": item["zeolite_code"],
+                                "n_heavy": item["n_heavy"],
+                                "sa_score": item["sa_score"],
+                                "hge_pred_osda": float(e_osda[i]),
+                                "best_dmin_hg": float(best_dmin),
+                                "top_pose_cifs": top_cifs,
+                                "hge_inference_ms": round(ms_pair, 3),
+                            }
+                        )
+                    if b_idx % 10 == 0 or b_idx == len(starts):
+                        print(f"[Stage3-Calib] HGE 推理进度: {b_idx}/{len(starts)} 批 ({len(scored_rows)}/{len(pool_items)} 对, {time.perf_counter()-t0:.1f}s)")
+        finally:
+            ds.close()
+
+        scored_df = pd.DataFrame(scored_rows)
+        pcts = np.percentile(scored_df["hge_pred_osda"], [0, 10, 25, 50, 75, 90, 100])
+        print(
+            "[Stage3-Calib] 评估池 HGE 预测能谱分布 (kJ/mol OSDA): "
+            f"min={pcts[0]:.1f}, p10={pcts[1]:.1f}, p25={pcts[2]:.1f}, "
+            f"p50={pcts[3]:.1f}, p75={pcts[4]:.1f}, p90={pcts[5]:.1f}, max={pcts[6]:.1f}"
+        )
+
+        selected_df = _select_stratified_calibration_pairs(
+            scored_df, n_bins=n_bins, n_per_bin=n_per_bin, seed=seed
+        )
+        print(
+            f"[Stage3-Calib] 已盲态锁定 {len(selected_df)} 对全能谱分层校准复合物 "
+            f"(分相: {selected_df['zeolite_code'].value_counts().to_dict()}, "
+            f"HGE范围: [{selected_df['hge_pred_osda'].min():.1f}, {selected_df['hge_pred_osda'].max():.1f}])"
+        )
+
+        pose_tasks = []
+        for r in selected_df.to_dict(orient="records"):
+            for rank_i, cname in enumerate(r["top_pose_cifs"], start=1):
+                pose_tasks.append(
+                    {
+                        "mol_id": f"{r['mol_id']}__p{rank_i}",
+                        "orig_mol_id": str(r["mol_id"]),
+                        "pose_rank": int(rank_i),
+                        "smiles": str(r["smiles"]),
+                        "zeolite_code": str(r["zeolite_code"]),
+                        "complex_cif": str(cname),
+                        "complex_cif_name": str(cname),
+                        "hge_pred_osda": float(r["hge_pred_osda"]),
+                        "delta_e_sel": 0.0,
+                        "sa_score": float(r["sa_score"]),
+                        "tanimoto_smax": 0.0,
+                        "hge_inference_ms": float(r["hge_inference_ms"]),
+                    }
+                )
+
+        manifest_payload = {
+            "seed": int(seed),
+            "n_bins": int(n_bins),
+            "n_per_bin": int(n_per_bin),
+            "top_poses_per_pair": int(top_poses_per_pair),
+            "num_pairs": int(len(selected_df)),
+            "zeolite_cifs": zeolite_cifs,
+            "tasks": pose_tasks,
+        }
+        atomic_save_json(calib_manifest_p, manifest_payload)
+
+    # === 步骤 2：从全量对接归档流式解包所需 CIF ===
+    extract_dir = wdir / "extracted_calib_poses"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    needed_names = {str(t["complex_cif_name"]) for t in pose_tasks}
+    missing_names = {nm for nm in needed_names if not (extract_dir / nm).exists()}
+    if missing_names:
+        print(f"[Stage3-Calib] 正在从全量归档流式抽取 {len(missing_names)} 个校准构象 CIF ...")
+        with tarfile.open(all_poses_archive_tar, "r:gz") as tf:
+            found = 0
+            for member in tf:
+                bname = Path(member.name).name
+                if bname in missing_names and member.isfile():
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        (extract_dir / bname).write_bytes(fobj.read())
+                        found += 1
+                        if found >= len(missing_names):
+                            break
+        print(f"[Stage3-Calib] CIF 抽取完成: {found}/{len(missing_names)}")
+
+    remapped_tasks = []
+    for t in pose_tasks:
+        tc = dict(t)
+        tc["complex_cif"] = str(extract_dir / str(tc["complex_cif_name"]))
+        remapped_tasks.append(tc)
+    local_run_manifest = wdir / "calib_run_manifest.json"
+    atomic_save_json(local_run_manifest, {"tasks": remapped_tasks, "zeolite_cifs": zeolite_cifs})
+
+    # === 步骤 3：多核并行执行 GULP 6.2 弛豫（支持逐条断点续跑） ===
+    req_workers = int(s3.get("num_workers", -1))
+    num_workers = (os.cpu_count() or 2) if req_workers <= 0 else req_workers
+    worker_script = get_repo_root() / "scripts" / "run_gulp_worker.py"
+    cmd = [
+        sys.executable,
+        str(worker_script),
+        "--manifest", str(local_run_manifest),
+        "--output-csv", str(raw_poses_csv),
+        "--work-dir", str(wdir / "gulp_runs"),
+        "--timeout", str(int(task_timeout_sec)),
+        "--workers", str(int(num_workers)),
+        "--max-cycles", str(int(max_opt_cycles)),
+    ]
+    if gulp_bin is not None:
+        cmd.extend(["--gulp-bin", str(gulp_bin)])
+    if gulp_lib is not None:
+        cmd.extend(["--gulp-lib", str(gulp_lib)])
+    if not resume:
+        cmd.append("--no-resume")
+    print(f"[Stage3-Calib] 启动 {num_workers} 核并行 GULP 6.2 全能谱校准 ({len(remapped_tasks)} 个构象任务) ...")
+    subprocess.run(cmd, check=True)
+
+    # === 步骤 4：按 OSDB 构象极小值协议聚合每对的 Top-2 构象结果 ===
+    raw_df = pd.read_csv(raw_poses_csv)
+    raw_df["orig_mol_id"] = raw_df["mol_id"].astype(str).str.replace(r"__p\d+$", "", regex=True)
+    valid_raw_all = filter_physically_valid_gulp_df(
+        raw_df,
+        sanity_range=sanity_range,
+        expected_loadings=expected_loadings,
+    )
+    valid_pose_keys = set(
+        zip(valid_raw_all["mol_id"].astype(str), valid_raw_all["zeolite_code"].astype(str).str.upper())
+    ) if not valid_raw_all.empty else set()
+
+    agg_rows: List[Dict[str, Any]] = []
+    for (orig_mid, zc), grp in raw_df.groupby(["orig_mol_id", "zeolite_code"], sort=False):
+        zc_up = str(zc).upper()
+        is_valid_pose = grp["mol_id"].astype(str).map(lambda m: (m, zc_up) in valid_pose_keys)
+        valid_g = grp[is_valid_pose]
+        if not valid_g.empty:
+            best_row = valid_g.sort_values("e_bind_gulp_osda", ascending=True).iloc[0].to_dict()
+        else:
+            ok_g = grp[grp["status"] == "ok"]
+            best_row = (
+                ok_g.sort_values("e_bind_gulp_osda", ascending=True).iloc[0].to_dict()
+                if not ok_g.empty
+                else grp.iloc[0].to_dict()
+            )
+        best_row["mol_id"] = str(orig_mid)
+        best_row["subset"] = "stratified_calib"
+        best_row["poses_evaluated"] = int(len(grp))
+        best_row.pop("orig_mol_id", None)
+        agg_rows.append(best_row)
+
+    calib_df = pd.DataFrame(agg_rows).sort_values("hge_pred_osda", ascending=True).reset_index(drop=True)
+    atomic_write_text(out_calib_p, calib_df.to_csv(index=False))
+    print(f"[Stage3-Calib] 全能谱分层校准结果已保存: {out_calib_p} ({len(calib_df)} 对)")
+
+    return summarize_gulp_verification(
+        verified_csv=top60_verified_csv,
+        screening_cfg=cfg,
+        summary_json_path=summary_json_path,
+        star_candidates_json_path=star_candidates_json_path,
+        stratified_calib_csv=out_calib_p,
     )

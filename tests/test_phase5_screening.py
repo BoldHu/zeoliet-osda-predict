@@ -447,9 +447,92 @@ def test_stale_pre_v2_csv_invalidation() -> None:
         print("[PASS] 旧版异常 GULP CSV 自动识别备份与正常缓存保留校验通过")
 
 
+def test_outlier_filter_and_stratified_summary() -> None:
+    from src.screening.stage3_gulp_verifier import (
+        _select_stratified_calibration_pairs,
+        filter_physically_valid_gulp_df,
+    )
+
+    cfg = load_yaml(REPO_ROOT / "configs" / "screening_2m.yaml")
+    with tempfile.TemporaryDirectory(prefix="zeohge_strat_") as tmp_s:
+        tmp = Path(tmp_s)
+        top60_csv = tmp / "top60.csv"
+        pd.DataFrame(
+            [
+                # 异常双分子融合行（CHA n_osda=2, -691.56）必须被彻底拦截
+                {"mol_id": "BAD_MERGED", "smiles": "CC[N+](C)(C)C", "zeolite_code": "CHA", "status": "ok", "n_osda": 2, "e_bind_gulp_osda": -691.56, "hge_pred_osda": -78.2, "delta_e_sel": -80.0, "sa_score": 3.1, "tanimoto_smax": 0.24, "gulp_elapsed_sec": 95.0, "hge_inference_ms": 75.0},
+                # 正常 CHA (n_osda=3) 与 AEI (n_osda=4) 明星候选
+                {"mol_id": "STAR_1", "smiles": "CC[N+](C)(C)CC", "zeolite_code": "AEI", "status": "ok", "n_osda": 4, "e_bind_gulp_osda": -163.4, "hge_pred_osda": -168.5, "delta_e_sel": -35.0, "sa_score": 2.69, "tanimoto_smax": 0.47, "gulp_elapsed_sec": 90.0, "hge_inference_ms": 75.0},
+                {"mol_id": "STAR_2", "smiles": "CC[N+](C)(C)CCC", "zeolite_code": "AEI", "status": "ok", "n_osda": 4, "e_bind_gulp_osda": -156.0, "hge_pred_osda": -170.0, "delta_e_sel": -28.0, "sa_score": 3.26, "tanimoto_smax": 0.23, "gulp_elapsed_sec": 88.0, "hge_inference_ms": 75.0},
+                {"mol_id": "STAR_3", "smiles": "CC[N+](C)(C)CCCC", "zeolite_code": "AEI", "status": "ok", "n_osda": 4, "e_bind_gulp_osda": -146.3, "hge_pred_osda": -153.7, "delta_e_sel": -22.0, "sa_score": 3.14, "tanimoto_smax": 0.23, "gulp_elapsed_sec": 92.0, "hge_inference_ms": 75.0},
+                {"mol_id": "CHA_OK1", "smiles": "CC[N+](C)(C)C1CC1", "zeolite_code": "CHA", "status": "ok", "n_osda": 3, "e_bind_gulp_osda": -125.5, "hge_pred_osda": -111.5, "delta_e_sel": -8.0, "sa_score": 2.45, "tanimoto_smax": 0.41, "gulp_elapsed_sec": 110.0, "hge_inference_ms": 75.0},
+                {"mol_id": "CHA_OK2", "smiles": "CC[N+](C)(C)C1CCC1", "zeolite_code": "CHA", "status": "ok", "n_osda": 3, "e_bind_gulp_osda": -104.7, "hge_pred_osda": -149.1, "delta_e_sel": 5.0, "sa_score": 2.73, "tanimoto_smax": 0.32, "gulp_elapsed_sec": 115.0, "hge_inference_ms": 75.0},
+                {"mol_id": "CHA_OK3", "smiles": "CC[N+](C)(C)C1CCCC1", "zeolite_code": "CHA", "status": "ok", "n_osda": 3, "e_bind_gulp_osda": -87.1, "hge_pred_osda": -140.0, "delta_e_sel": 12.0, "sa_score": 3.40, "tanimoto_smax": 0.35, "gulp_elapsed_sec": 112.0, "hge_inference_ms": 75.0},
+                # 假定另一条能量恰落入 [-350, 50] 但 n_osda=2 的融合异常行也应被拦截
+                {"mol_id": "BAD_MERGED_IN_RANGE", "smiles": "CC[N+](C)(C)C", "zeolite_code": "CHA", "status": "ok", "n_osda": 2, "e_bind_gulp_osda": -290.0, "hge_pred_osda": -110.0, "delta_e_sel": -40.0, "sa_score": 3.0, "tanimoto_smax": 0.30, "gulp_elapsed_sec": 100.0, "hge_inference_ms": 75.0},
+            ]
+        ).to_csv(top60_csv, index=False)
+
+        filtered = filter_physically_valid_gulp_df(
+            pd.read_csv(top60_csv), sanity_range=(-350.0, 50.0), expected_loadings={"AEI": 4, "CHA": 3}
+        )
+        assert "BAD_MERGED" not in set(filtered["mol_id"])
+        assert "BAD_MERGED_IN_RANGE" not in set(filtered["mol_id"])
+        assert len(filtered) == 6
+
+        # 全能谱分层校准 CSV 应更新相关性主指标同时严格保留 Top60 明星分子与命中数
+        calib_csv = tmp / "stratified_calib.csv"
+        xs = np.linspace(-170.0, 20.0, 24)
+        pd.DataFrame(
+            {
+                "mol_id": [f"CAL_{i:02d}" for i in range(24)],
+                "smiles": ["CC[N+](C)(C)CC"] * 24,
+                "zeolite_code": ["AEI"] * 12 + ["CHA"] * 12,
+                "status": ["ok"] * 24,
+                "n_osda": [4] * 12 + [3] * 12,
+                "e_bind_gulp_osda": xs,
+                "hge_pred_osda": xs + np.linspace(-6.0, 6.0, 24),
+                "gulp_elapsed_sec": [80.0] * 24,
+                "hge_inference_ms": [75.0] * 24,
+            }
+        ).to_csv(calib_csv, index=False)
+
+        stars_p = tmp / "stars.json"
+        sum_p = tmp / "summary.json"
+        res = summarize_gulp_verification(
+            verified_csv=top60_csv,
+            screening_cfg=cfg,
+            summary_json_path=sum_p,
+            star_candidates_json_path=stars_p,
+            stratified_calib_csv=calib_csv,
+        )
+        stars_out = json.loads(stars_p.read_text(encoding="utf-8"))
+        assert stars_out[0]["mol_id"] == "STAR_1"
+        assert all(s["mol_id"] not in ("BAD_MERGED", "BAD_MERGED_IN_RANGE") for s in stars_out)
+        assert res["calibration_mode"] == "stratified_full_spectrum"
+        assert res["spearman_rho_vs_gulp"] > 0.98
+        assert res["num_novel_verified_hits"] == 6
+
+        # 验证盲态分箱选样在全能谱均匀取样
+        rng = np.random.default_rng(42)
+        pool = pd.DataFrame(
+            {
+                "mol_id": [f"M_{i}" for i in range(180)],
+                "zeolite_code": ["AEI" if i % 2 == 0 else "CHA" for i in range(180)],
+                "hge_pred_osda": rng.uniform(-180.0, 20.0, size=180),
+                "best_dmin_hg": rng.uniform(1.7, 2.8, size=180),
+            }
+        )
+        sel = _select_stratified_calibration_pairs(pool, n_bins=6, n_per_bin=6, seed=42)
+        assert len(sel) == 36
+        assert float(sel["hge_pred_osda"].max() - sel["hge_pred_osda"].min()) > 150.0
+        print("[PASS] 异常融合构象过滤、全能谱盲态分箱与双表汇总校验全部通过")
+
+
 if __name__ == "__main__":
     test_syntax_and_zero_torch_in_void_worker()
     test_gulp_gin_and_got_parser()
     test_stale_pre_v2_csv_invalidation()
+    test_outlier_filter_and_stratified_summary()
     test_end_to_end_stage1_stage2_stage3_and_timeout_resume()
     print("\n=== ALL PHASE 5 SCREENING & CROSS-PROCESS CHECKS PASSED ===")

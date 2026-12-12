@@ -48,15 +48,23 @@ PALETTE_CYCLE: List[str] = [
     PALETTE["slate"],
 ]
 
-_FONT_CANDIDATES_CJK = [
+_FONT_CANDIDATES_CJK_PREFERRED_SERIF = [
     "SimSun",
     "Noto Serif CJK SC",
     "Songti SC",
     "STSong",
     "AR PL UMing CN",
+]
+
+_FONT_CANDIDATES_CJK = [
+    *_FONT_CANDIDATES_CJK_PREFERRED_SERIF,
+    "Noto Serif CJK JP",
+    "Noto Serif CJK TC",
+    "Noto Serif CJK KR",
     "Microsoft YaHei",
     "Noto Sans CJK SC",
     "SimHei",
+    "Noto Sans CJK JP",
 ]
 
 _FONT_CANDIDATES_LATIN = [
@@ -69,11 +77,17 @@ _FONT_CANDIDATES_LATIN = [
 _NOTO_URLS = (
     (
         "NotoSerifCJKsc-Regular.otf",
-        "https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf",
+        (
+            "https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf",
+            "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf",
+        ),
     ),
     (
         "NotoSerifCJKsc-Bold.otf",
-        "https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Bold.otf",
+        (
+            "https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Bold.otf",
+            "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Bold.otf",
+        ),
     ),
 )
 
@@ -97,29 +111,43 @@ def _available_font_names() -> set:
 
 
 def _download_noto_serif_if_needed(font_cache_dir: Path) -> None:
-    """在 Linux / Colab 环境缺失中文字体时自动下载开源思源宋体 Noto Serif CJK SC。"""
+    """在 Linux / Colab 环境缺失独立简体思源宋体时自动下载 Noto Serif CJK SC (Regular/Bold OTF)。"""
     try:
         import requests
 
         font_cache_dir.mkdir(parents=True, exist_ok=True)
-        for fname, url in _NOTO_URLS:
+        for fname, urls in _NOTO_URLS:
             dst = font_cache_dir / fname
-            if dst.exists() and dst.stat().st_size > 100_000:
+            if dst.exists() and dst.stat().st_size > 1_000_000:
                 continue
-            resp = requests.get(url, timeout=25)
-            if resp.status_code == 200 and len(resp.content) > 100_000:
-                dst.write_bytes(resp.content)
+            for url in urls:
+                try:
+                    resp = requests.get(url, timeout=30)
+                    if resp.status_code == 200 and len(resp.content) > 1_000_000:
+                        dst.write_bytes(resp.content)
+                        break
+                except Exception:
+                    continue
         _register_custom_font_dirs([font_cache_dir])
     except Exception:
         pass
 
 
 def _font_file_for_name(font_name: str) -> Optional[str]:
-    """返回指定字体名对应的首个物理字体文件路径。"""
+    """返回指定字体名对应的物理字体文件路径（优先选择 Regular/Normal 非粗体字面）。"""
+    fallback: Optional[str] = None
     for f in fm.fontManager.ttflist:
-        if f.name == font_name:
-            return str(f.fname)
-    return None
+        if f.name != font_name:
+            continue
+        fpath = str(f.fname)
+        low_path = fpath.lower()
+        weight = getattr(f, "weight", 400)
+        is_normal = (weight in (400, "normal", "regular")) and ("bold" not in low_path) and ("black" not in low_path)
+        if is_normal:
+            return fpath
+        if fallback is None:
+            fallback = fpath
+    return fallback
 
 
 def _mpl_version_tuple() -> Tuple[int, int]:
@@ -150,13 +178,28 @@ def _pick_verified_cjk_font(avail: set) -> Optional[str]:
     for name in _FONT_CANDIDATES_CJK:
         if name in avail and _font_has_cjk_glyphs(name):
             return name
-    # 兜底扫描系统里所有包含 CJK/Song/Hei/Kai/Ming 的字体
-    for name in sorted(avail):
-        low = name.lower()
-        if any(tok in low for tok in ("cjk", "song", "simsun", "hei", "yahei", "uming", "ming", "pingfang")):
-            if _font_has_cjk_glyphs(name):
-                return name
+    # 兜底扫描：先优先匹配衬线/宋体/明体，再回退无衬线/黑体，杜绝按字母序误选 Sans
+    serif_first = [
+        name for name in sorted(avail)
+        if any(tok in name.lower() for tok in ("serif", "song", "simsun", "uming", "ming"))
+    ]
+    sans_fallback = [
+        name for name in sorted(avail)
+        if name not in serif_first
+        and any(tok in name.lower() for tok in ("cjk", "hei", "yahei", "pingfang"))
+    ]
+    for name in serif_first + sans_fallback:
+        if _font_has_cjk_glyphs(name):
+            return name
     return None
+
+
+def _has_preferred_simplified_serif(avail: set) -> bool:
+    """检查是否已注册独立简体中文宋体（SimSun / Noto Serif CJK SC / Songti SC / STSong）。"""
+    return any(
+        name in avail and _font_has_cjk_glyphs(name)
+        for name in _FONT_CANDIDATES_CJK_PREFERRED_SERIF
+    )
 
 
 def setup_journal_style(
@@ -177,11 +220,13 @@ def setup_journal_style(
     _register_custom_font_dirs(extra_dirs)
 
     avail = _available_font_names()
-    cjk_font = _pick_verified_cjk_font(avail)
-    if cjk_font is None and auto_download_cjk:
+    # Colab/Ubuntu 预装的 fonts-noto-cjk 多为 .ttc 集合文件，Matplotlib 仅注册其 0 号 JP 字面；
+    # 当 auto_download_cjk=True 且未注册独立简体宋体时，主动下载 NotoSerifCJKsc-Regular/Bold.otf。
+    if auto_download_cjk and not _has_preferred_simplified_serif(avail):
         _download_noto_serif_if_needed(Path(font_cache_dir))
         avail = _available_font_names()
-        cjk_font = _pick_verified_cjk_font(avail)
+
+    cjk_font = _pick_verified_cjk_font(avail)
 
     latin_font = next((name for name in _FONT_CANDIDATES_LATIN if name in avail), "DejaVu Serif")
     cjk_font_final = cjk_font or latin_font
@@ -198,12 +243,15 @@ def setup_journal_style(
 
     # 关键：当字符串同时包含中文与 $...$ 数学公式时，Matplotlib 3.8+ mathtext 会用 mathtext.rm
     # 渲染非数学中文片段；若 mathtext.fontset="stix"，STIXGeneral 无中文字形会导致方块乱码！
-    # 使用 custom 数学字体集：普通文本走 CJK 宋体、斜体变量走 Times/Liberation、符号回退 STIX。
+    # 使用 custom 数学字体集：普通文本走 CJK 宋体、斜体/手写体变量走 Times/Liberation、符号回退 STIX；
+    # 同时显式覆写 mathtext.cal 与 font.cursive，消除 Linux/Colab 下 "Font family ['cursive'] not found" 告警。
     mathtext_params: Dict[str, object] = {
         "mathtext.fontset": "custom",
         "mathtext.rm": cjk_font_final,
         "mathtext.sf": cjk_font_final,
         "mathtext.it": f"{latin_font}:italic",
+        "mathtext.cal": f"{latin_font}:italic",
+        "mathtext.tt": "DejaVu Sans Mono",
         "mathtext.bf": f"{cjk_font_final}:bold",
         "mathtext.default": "regular",
     }
@@ -215,6 +263,7 @@ def setup_journal_style(
             "font.family": "serif",
             "font.serif": serif_unique,
             "font.sans-serif": serif_unique,
+            "font.cursive": [latin_font, "DejaVu Serif"],
             **mathtext_params,
             "axes.unicode_minus": False,
             "font.size": base_fontsize,

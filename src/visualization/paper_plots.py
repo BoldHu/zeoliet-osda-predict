@@ -779,8 +779,10 @@ def plot_fig7_gulp_verification_and_stars(
     output_dir: PathLike,
     formats: Sequence[str] = ("png", "pdf", "svg", "tiff"),
     dpi: int = 600,
+    sanity_range: Tuple[float, float] = (-350.0, 50.0),
+    highlight_stars: bool = True,
 ) -> Dict[str, str]:
-    """绘制图 7：(a) Top 60 HGE-Former vs GULP 6.2 一致性回归；(b) 耗时加速比；(c) Top 6 明星分子卡片。"""
+    """绘制图 7：(a) HGE-Former vs GULP 6.2 力场验证一致性回归；(b) 耗时加速比；(c) Top 6 明星分子卡片。"""
     setup_journal_style()
     fig = plt.figure(figsize=(DOUBLE_COL_INCH, 14.8 * CM_TO_INCH))
     outer = gridspec.GridSpec(2, 1, figure=fig, height_ratios=[1.05, 1.15], hspace=0.30)
@@ -789,18 +791,56 @@ def plot_fig7_gulp_verification_and_stars(
     top_gs = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer[0], width_ratios=[1.25, 1.0], wspace=0.28)
     ax_a = fig.add_subplot(top_gs[0, 0])
 
-    ok = gulp_df[gulp_df["status"] == "ok"].copy() if "status" in gulp_df.columns else gulp_df.copy()
-    yt = ok["e_bind_gulp_osda"].to_numpy(dtype=np.float64)
-    yp = ok["hge_pred_osda"].to_numpy(dtype=np.float64)
+    ok_raw = gulp_df[gulp_df["status"] == "ok"].copy() if "status" in gulp_df.columns else gulp_df.copy()
+    e_lo, e_hi = float(sanity_range[0]), float(sanity_range[1])
+    yt_all = pd.to_numeric(ok_raw["e_bind_gulp_osda"], errors="coerce")
+    yp_all = pd.to_numeric(ok_raw["hge_pred_osda"], errors="coerce")
+    valid_mask = np.isfinite(yt_all) & np.isfinite(yp_all) & (yt_all >= e_lo) & (yt_all <= e_hi)
+
+    # 防御性剔除对接双分子融合导致的异常装载数行（如 CHA 期望 3 分子被合并为 2）
+    if {"n_osda", "zeolite_code"}.issubset(ok_raw.columns):
+        expected_load = {"AEI": 4, "CHA": 3}
+        n_vals = pd.to_numeric(ok_raw["n_osda"], errors="coerce")
+        for zc, exp_n in expected_load.items():
+            z_mask = ok_raw["zeolite_code"].astype(str).str.upper() == zc
+            if int(z_mask.sum()) >= 3 and int((z_mask & (n_vals.round() == exp_n)).sum()) >= max(2, int(0.5 * z_mask.sum())):
+                valid_mask &= (~z_mask) | (n_vals.round() == exp_n)
+
+    ok = ok_raw[valid_mask].copy() if int(valid_mask.sum()) >= 2 else ok_raw[np.isfinite(yt_all) & np.isfinite(yp_all)].copy()
+    yt = pd.to_numeric(ok["e_bind_gulp_osda"], errors="coerce").to_numpy(dtype=np.float64)
+    yp = pd.to_numeric(ok["hge_pred_osda"], errors="coerce").to_numpy(dtype=np.float64)
     phases = ok["zeolite_code"].astype(str).tolist() if "zeolite_code" in ok.columns else ["AEI"] * len(ok)
 
     for ph, col, mk in (("AEI", PALETTE["emerald"], "o"), ("CHA", PALETTE["deep_blue"], "s")):
         idx = [i for i, p in enumerate(phases) if p.upper() == ph]
         if idx:
-            ax_a.scatter(yt[idx], yp[idx], c=col, marker=mk, s=24, alpha=0.85, edgecolors="white", linewidths=0.4, label=ph)
+            ax_a.scatter(yt[idx], yp[idx], c=col, marker=mk, s=24, alpha=0.82, edgecolors="white", linewidths=0.4, label=ph)
 
-    lo = float(min(np.min(yt), np.min(yp))) - 8.0
-    hi = float(max(np.max(yt), np.max(yp))) + 8.0
+    # 若外部传入明星候选分子且其坐标在物理合理区间内，用金色五角星突出标注（仅可视化，不篡改回归统计）
+    star_pts_x, star_pts_y = [], []
+    if highlight_stars and star_candidates:
+        for st in list(star_candidates)[:6]:
+            sx = st.get("e_bind_gulp_osda")
+            sy = st.get("hge_pred_osda")
+            if sx is not None and sy is not None:
+                try:
+                    sxf, syf = float(sx), float(sy)
+                    if math.isfinite(sxf) and math.isfinite(syf) and (e_lo <= sxf <= e_hi):
+                        star_pts_x.append(sxf)
+                        star_pts_y.append(syf)
+                except (TypeError, ValueError):
+                    pass
+    if star_pts_x:
+        ax_a.scatter(
+            star_pts_x, star_pts_y,
+            c=PALETTE["amber"], marker="*", s=78, zorder=5,
+            edgecolors=PALETTE["dark_text"], linewidths=0.45, label="Top 6 明星候选",
+        )
+
+    all_x = np.concatenate([yt, np.asarray(star_pts_x, dtype=np.float64)]) if star_pts_x else yt
+    all_y = np.concatenate([yp, np.asarray(star_pts_y, dtype=np.float64)]) if star_pts_y else yp
+    lo = float(min(np.min(all_x), np.min(all_y))) - 10.0
+    hi = float(max(np.max(all_x), np.max(all_y))) + 10.0
     ax_a.plot([lo, hi], [lo, hi], "--", color=PALETTE["coral_red"], linewidth=1.1, label=r"$y=x$")
 
     if yt.size >= 3:
@@ -809,8 +849,8 @@ def plot_fig7_gulp_verification_and_stars(
         ax_a.plot(xs, slope * xs + intercept, "-", color=PALETTE["dark_text"], linewidth=0.9, alpha=0.75)
         ax_a.text(
             0.04, 0.95,
-            f"MAE = {mae(yt, yp):.2f}\nRMSE = {rmse(yt, yp):.2f}\n" + r"$\rho$" + f" = {spearman_rho(yt, yp):.3f}",
-            transform=ax_a.transAxes, va="top", ha="left", fontsize=7.0,
+            f"$N$ = {yt.size}\nMAE = {mae(yt, yp):.2f}\nRMSE = {rmse(yt, yp):.2f}\n" + r"$\rho$" + f" = {spearman_rho(yt, yp):.3f}",
+            transform=ax_a.transAxes, va="top", ha="left", fontsize=6.8,
             bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=PALETTE["light_gray"], alpha=0.92),
         )
 
@@ -819,7 +859,7 @@ def plot_fig7_gulp_verification_and_stars(
     ax_a.set_xlabel(r"GULP 6.2 弛豫结合能 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
     ax_a.set_ylabel(r"HGE-Former 预测结合能 / ($\mathrm{kJ\cdot mol^{-1}\ OSDA}$)")
     ax_a.grid(True, alpha=0.45)
-    ax_a.legend(loc="lower right", fontsize=6.8)
+    ax_a.legend(loc="lower right", fontsize=6.5)
     _add_panel_tag(ax_a, "(a)", x=-0.15, y=1.04)
 
     # --- (b) 单体系耗时加速比对数对比 ---
