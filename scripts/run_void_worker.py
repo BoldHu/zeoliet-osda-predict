@@ -590,8 +590,8 @@ def _dock_voronoi_cavity_fallback(
             rng=rng,
             n_global_trials=int(n_global_trials),
             n_keep=pool_size,
-            refine_rounds=2,
-            refine_samples=20,
+            refine_rounds=3,
+            refine_samples=24,
         )
         cage_pools.append(c_pool)
 
