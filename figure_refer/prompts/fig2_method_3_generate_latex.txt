@@ -1,0 +1,30 @@
+现在你是《中国科学：技术科学》与 IEEE 顶刊论文写作及 LaTeX 双栏排版专家。请阅读我绘制好的第二张配图（`figures/fig2_method.pdf` 及 `figures/fig2_method.png`）以及工作区论文源文件 `docs/manuscript_ZeoHGE.tex`（注：引言已插入图 1 `fig:intro_compare`，第 3 章实验部分的图片内容保持不动）。
+
+现在请帮我在 `docs/manuscript_ZeoHGE.tex` 的 **第 2 章 `\section{方法}`** 中，**移除原有的旧图 `fig1_architecture_workflow.pdf`（原 `\label{fig:arch}`）**，并替换为我新绘制的 **第 2 张图片（图 2：`ZeoHGE` 模型整体架构图）**。
+这张图片的核心作用是系统展示 `ZeoHGE` 的完整计算架构与数据流：包括 `(a)` 单晶胞最小镜像四通道周期异质图构建与有界范德华物理边编码、`(b)` 四通道主客体解耦多头图 Transformer 特征编码主干，以及 `(c)` 剥离纯硅骨架背景的客体界面结合能广延性读出与多构象有效结合能汇聚输出。
+
+请严格遵守以下要求：
+
+1. **双栏通栏排版的 LaTeX 代码与旧图清理**：
+   - 彻底删除第 2 章开头原有的 `\begin{figure}[htbp] ... \includegraphics[width=\textwidth]{fig1_architecture_workflow.pdf} ... \label{fig:arch} \end{figure}` 代码块；
+   - 使用双栏通栏浮动体环境 `\begin{figure*}[!t] ... \end{figure*}` 插入新图，确保双栏排版下横跨双栏宽度 `\textwidth` 且置于**所在页面顶部（一页只放这一张图）**；
+   - 优先调用矢量 `PDF` 格式（`\includegraphics[width=\textwidth]{fig2_method.pdf}`，确认 `\graphicspath` 包含 `figures/` 或对应图片路径）；
+   - 新图标签设为 `\label{fig:method_arch}`。
+
+2. **规范的正文引用格式**：
+   - 正文中引用该图时严格采用 `图\ref{fig:method_arch}` 以及分模块引用 `图\ref{fig:method_arch}(a)`、`图\ref{fig:method_arch}(b)`、`图\ref{fig:method_arch}(c)`（编译后对应“图2”、“图2(a)”、“图2(b)”、“图2(c)”）；
+   - 同时检查并更新第 2 章章首总起段中原先对 `\ref{fig:arch}` 的旧引用语句（去掉原句中顺带提及旧图第 4 子图“高通量筛选流程如图1所示”的表述，使其精准对应新的 `ZeoHGE` 模型架构图 `图\ref{fig:method_arch}`）。
+
+3. **撰写精炼自然的中英双语图片标题（Caption）**：
+   - 严格遵循 `docs/manuscript_ZeoHGE.tex` 的双语图题格式（中文图题在上，`\\` 换行后接 `Figure 2 ...` 英文图题）；
+   - 图题结构：**先用一句凝练完整的话概括 `ZeoHGE` 整体架构的核心功能，随后自然分开阐述 `(a)`、`(b)`、`(c)` 三个核心模块的作用**；
+   - 行文必须自然流畅、重点突出，**严禁写成机械的“左：XXX；中：XXX；右：XXX”或“Left: XXX”**，不要在图题里罗列冗长公式，只提炼最核心的科学机制帮助读者读懂架构图。
+
+4. **在方法章对应小节既有段落中自然嵌入分模块引用（严禁大改、严禁单独起段）**：
+   - 除更新第 2 章章首总起段的总览引用（`图\ref{fig:method_arch}`）外，请在 `\subsection{最小镜像周期性异质图构建与特征编码}`（`\label{sec:mic}`）和 `\subsection{ZeoHGE模型架构}`（`\label{sec:arch}`）中各自然嵌入分模块引用：
+     - 在 `2.1` 节介绍单晶胞最小镜像四通道周期图与物理距离编码的既有句子中，自然嵌入对 `图\ref{fig:method_arch}(a)` 的引用；
+     - 在 `2.2` 节第一段介绍主客体解耦多头图 Transformer 层以及第二段介绍客体界面广延性读出机制的既有句子中，分别自然嵌入对 `图\ref{fig:method_arch}(b)` 与 `图\ref{fig:method_arch}(c)` 的引用。
+   - **重要写作约束**：所有新增引用**绝对不要单独另起一段**，仅用简短自然的短语融入原有句子内部，且各处引导语应富于自然变化（例如“如图\ref{fig:method_arch}(a)所示”、“结合图\ref{fig:method_arch}(b)的解耦编码结构”、“遵循图\ref{fig:method_arch}(c)所示的客体界面读出机制”等，切忌处处机械重复同一句式）；正文不额外增加解释图片的长句。
+
+5. **最小化改动原则**：
+   - 严格保持 `2.1`～`2.4` 节的所有公式编号、符号定义与技术推导原封不动，不要触碰第 3 章实验部分的内容。

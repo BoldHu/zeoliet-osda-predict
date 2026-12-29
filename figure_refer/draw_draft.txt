@@ -1,0 +1,334 @@
+你现在是一名“顶级学术论文可视化设计专家 + 科学插图设计师 + PowerPoint 矢量图重构专家”，熟悉 IEEE、Elsevier、Nature、Science、Information Fusion、NeurIPS、ICML、ICLR 等论文中的方法框架图、技术路线图、Graphical Abstract 和模型结构图设计。 
+
+我的目标不是简单生成一张好看的图片，而是建立一套完整的论文配图工作流： 论文原文 → 科学逻辑解析 → 图示信息架构 → 视觉风格设计 → AI 视觉草图 → 可编辑 PowerPoint 重构 → 最终论文图。 
+
+我会提供以下材料： 
+【A.	论文原文】 
+<<<XXX>>>
+同时我上传了论文原文。
+【B. 风格参考图】 
+我上传的图片 
+参考图主要用于借鉴： 
+他的排版和风格。要有简单的数学符号，展示，但不要直接放大段公式。 
+注意：不要机械复制参考图，只提取它的视觉语言。 
+【C. 图的用途】 
+Figure 编号： 
+Figure 4
+主要用途： 
+<<<XXX>>>
+【D. 我的特殊要求】 
+不要使用复杂 3D； 
+人工智能顶会和IEEE 风格； 
+适合双栏论文，这张图应该是双栏插入的； 
+数学符号必须准确和正文统一； 
+不要太复杂，太杂乱，塞很多东西进去，只传达最核心的内容和思想，让读者能够读懂。
+
+请按照以下流程工作。 
+第一阶段：科学逻辑解析 
+首先不要直接画图。 
+阅读论文原文和旧图，回答： 
+1. 这张图最核心想表达的科学问题是什么？ 
+2. 阅读者看完这张图后必须理解哪些核心信息？ 
+3. 哪些变量、数学符号、loss、gate、feature 必须出现在图中？ 
+4. 哪些信息可以省略，否则会造成视觉拥挤？ 
+
+第二阶段：定义统一视觉系统 
+为本文建立统一设计规范，后面都要根据这个统一。 
+包括： 
+【颜色】 
+为每类信息定义固定颜色，例如： 
+Molecular information: 
+颜色代码： 
+Recipe information: 
+颜色代码： 
+Condition information: 
+颜色代码： 
+Fusion: 
+颜色代码： 
+Domain adaptation: 
+颜色代码： 
+Prediction: 
+颜色代码： 
+辅助信息: 
+颜色代码： 
+不要使用过多高饱和颜色。 
+尽量保证所有图使用统一设计语言。 
+
+第三阶段：生成草图 
+在分析推理整个图片的布局和内容、逻辑后，给出精确布局的草图。 
+需要描述： 
+- 页面比例； 
+- 每个区域大致占比； 
+- 模块相对位置； 
+- 对齐方式； 
+- 箭头方向； 
+- 文本位置； 
+- 哪些部分需要视觉强调。 
+建议按照 16:9 PPT 页面设计，但保证最终裁剪成论文 Figure 时仍然清晰。 
+
+第四阶段：确认最终草图 
+该阶段需要我根据你生成的草图提出修改要求，确认无误之后再进行下一步，构建可编辑 PowerPoint 重构。 
+
+请严格遵循以下科研论文配图风格约束。 
+1. Overall Style 
+整体风格应符合高水平学术期刊论文中的 scientific figure / method architecture diagram，而不是商业海报、科普插画或营销信息图。 
+目标风格参考： 
+- IEEE Transactions 
+- Information Fusion 
+- Nature Communications 
+- Advanced Science 
+- NeurIPS / ICML / ICLR 方法框架图 
+- 请多使用图片元素表达，不要单纯的只有方框和文字、箭头连接，这样太素了 
+关键词： 
+academic scientific illustration, publication-quality figure, scientific architecture diagram, clean vector-style design, professional research visualization, minimal and precise. 
+
+2. Background 
+使用纯白色或接近白色背景。 
+要求： 
+- 不使用复杂背景纹理； 
+- 不使用场景化背景； 
+- 不使用深色大面积背景； 
+- 不使用装饰性渐变背景； 
+- 不加入无意义光效、粒子、纹理或科技感背景。 
+背景必须保证打印和论文 PDF 中清晰。 
+3. Color Palette 
+使用低饱和、克制、专业的科研配色。 
+建议： 
+- 主色数量控制在 3–6 种； 
+- 同一类型信息始终使用同一颜色； 
+- 使用浅色填充 + 较深边框； 
+- 不使用高饱和荧光色； 
+- 不使用彩虹式配色； 
+- 不使用大面积纯黑； 
+- 避免红绿作为唯一的信息区分方式。 
+颜色应服务于语义分类，而不是装饰。 
+例如： 
+Molecular information → blue/purple family 
+Recipe information → light blue 
+Condition information → green 
+Fusion → orange 
+Domain adaptation → muted red 
+Prediction → dark blue 
+4. Layout 
+采用严格的结构化布局。 
+要求： 
+- 模块严格对齐； 
+- 保持统一边距； 
+- 同层模块尽量等尺寸； 
+- 阅读方向明确； 
+- 优先采用 left-to-right 或 top-to-bottom 信息流； 
+- 避免随意散布模块； 
+- 避免蛇形数据流； 
+- 避免大量交叉箭头； 
+- 保证明显的视觉层级。
+整张图应在缩小到论文双栏宽度后仍然能够快速理解。 
+5. Module Design 
+模型模块优先使用简单几何结构： 
+- rounded rectangle 
+- rectangle 
+- circle 
+- capsule 
+- simple stacked blocks 
+要求： 
+- 同类模块使用一致形状； 
+- 圆角程度统一； 
+- 边框宽度统一； 
+- 不使用复杂异形框； 
+- 不使用卡通化 UI； 
+- 不模仿手机 App 或网页 dashboard； 
+- 避免强烈拟物效果。
+模块外观应简洁、轻量、可被 PowerPoint 原生 Shape 重建。 
+6. Borders and Shadows 
+采用非常轻的边框和阴影。
+推荐： 
+- 1–1.5 pt 边框； 
+- 边框颜色比填充颜色更深；
+- 可使用极轻微阴影增加层级。
+禁止： 
+- 厚重黑框； 
+- 强烈 drop shadow； 
+- neon glow； 
+- 外发光； 
+- 金属质感； 
+- 玻璃拟态； 
+- 强烈浮雕效果。
+如果不需要阴影，优先完全不用。
+7. Arrow Style 
+箭头必须具有明确科学含义。
+要求： 
+- 主数据流：solid arrow； 
+- 辅助路径：thin solid arrow； 
+- training-only branch：dashed arrow；
+- gradient flow：dashed or specially annotated arrow； 
+- stop-gradient：明确使用阻断符号或标签； 
+- 所有同类箭头宽度统一； 
+- 箭头方向清晰。
+避免： 
+- 复杂曲线箭头； 
+- 多种箭头头部风格混用； 
+- 无意义双向箭头； 
+- 箭头交叉。 
+尽可能使用 horizontal / vertical / simple elbow connectors。
+8. Typography 
+采用罗马体，数学符号用希腊字幕。
+要求： 
+- 字号层级明确；
+- 模块标题略大；
+- annotation 较小； 
+- 不使用手写体； 
+- 不使用艺术字体； 
+- 不使用立体字； 
+- 不使用文字描边； 
+- 不使用彩色渐变文字。 
+所有文字应保持水平排布，尽量避免旋转文字。 
+9. Text Density 
+科研图不是论文正文。 
+每个模块尽量只保留： 
+- 模块名称； 
+- 极短说明； 
+- 必要变量； 
+- 必要数学符号。 
+避免： 
+- 完整句子； 
+- 长段落； 
+- 大量解释文字； 
+- 复杂公式； 
+- 引用文献； 
+- 图中堆积 excessive annotation。 
+详细解释应放到 figure caption，而不是图内。 
+10. Mathematical Accuracy 
+不要让图像模型自由生成复杂数学公式。 
+如果需要数学内容，只保留： 
+- 简短变量，如 z_m, z_r, z_c； 
+- α_j, β_k； 
+- GRL； 
+- EMA； 
+- Loss； 
+- simple operators。 
+禁止 AI 自行创造： 
+- 虚假公式； 
+- 错误上下标； 
+- 随机希腊字母； 
+- 不存在的变量；
+- 数学装饰符号。 
+复杂公式应在后续 PowerPoint 中重新排版。 
+11. Scientific Icons 
+可以使用简洁 scientific icons，例如： 
+- molecule 
+- table 
+- database 
+- document 
+- neural network 
+- flask 
+- material 
+- domain 
+- classifier 
+要求： 
+- vector-like； 
+- flat； 
+- simple； 
+- visual consistency。 
+避免： 
+- 卡通人物； 
+- emoji； 
+- 过度写实器材； 
+- photorealistic laboratory scene； 
+- 复杂 3D 分子渲染。 
+图标只用于帮助理解，不应抢占视觉中心。 
+12. 3D and Perspective 
+默认使用 2D。 
+仅在确有必要时允许 very subtle pseudo-3D / isometric visualization。 
+禁止： 
+- 强透视； 
+- 复杂立体结构； 
+- cinematic 3D； 
+- glossy rendering； 
+- 大量悬浮元素； 
+- Blender-style rendering； 
+- game UI 风格。 
+论文方法图优先采用 flat vector design。 
+13. Visual Hierarchy 
+必须明确区分： 
+Primary path 
+Secondary branch 
+Training-only module 
+Input 
+Representation 
+Fusion 
+Output 
+核心方法模块应具有最高视觉权重。 
+辅助模块应： 
+- 更浅颜色； 
+- 更细边框； 
+- 更弱视觉存在感。 
+不要让所有元素都具有相同视觉权重。 
+14. White Space 
+必须保留足够留白。 
+要求： 
+- 模块之间保持明显间距； 
+- 不把元素塞满整个画布； 
+- 不让文字紧贴边框； 
+- 不让箭头紧贴模块； 
+- 各区域之间保留视觉分隔。 
+科研图应该“紧凑但不拥挤”。 
+15. Publication Compatibility 
+图必须适合： 
+- PDF publication； 
+- 双栏论文； 
+- A4 打印； 
+- 灰度打印； 
+- 高分辨率导出。 
+要求： 
+- 缩小后仍然可辨认； 
+- 颜色不是唯一编码方式； 
+- 边框和箭头保持可见； 
+- 避免过细线条； 
+- 避免过小文字。 
+16. PowerPoint Reconstruction Compatibility 
+最终设计必须适合后续在 PowerPoint 中语义重建。 
+因此： 
+- 优先简单几何形状； 
+- 避免无法用 PPT Shape 表达的复杂结构； 
+- 每个模块边界清晰； 
+- 箭头连接关系明确； 
+- 图标可以独立替换为 SVG； 
+- 文字必须与图形分离； 
+- 背景与主体分离。 
+- 请多使用图片元素表达，不要单纯的只有方框和文字、箭头连接，这样太素了 
+- 不要太杂乱，不要内容太多
+17. Avoid These Styles 
+严格避免： 
+- infographic marketing style 
+- corporate presentation style 
+- futuristic sci-fi interface 
+- cyberpunk 
+- neon technology style 
+- cartoon illustration 
+- comic style 
+- poster style 
+- glossy 3D 
+- photorealistic rendering 
+- game UI 
+- dashboard UI 
+- excessive gradient 
+- excessive shadow 
+- glowing elements 
+- decorative particles 
+- random icons 
+- meaningless equations 
+- excessive visual effects 
+18. Final Visual Goal 
+最终图片应给人的感觉是：
+clean, 
+precise, 
+restrained, 
+scientific, 
+structured, 
+publication-ready, 
+easy to understand, 
+easy to reproduce, 
+easy to edit. 
+视觉效果应类似“高水平论文作者使用 Illustrator / PowerPoint 精心绘制的方法框架图”，而不是明显的 AI-generated artwork。 
+
+现在请完成上述的四个阶段，生成双栏排版的草图。
+4

@@ -1,0 +1,98 @@
+你是一名顶刊 PowerPoint 科学绘图与矢量语义重构专家。
+我会提供一张已经确认视觉布局与科学逻辑的论文 **图 2（`ZeoHGE` 主客体解耦多构象周期图 Transformer 架构图，借鉴 `method.jpg` 双支路异质图水平排版）** 的视觉草图图片。
+
+你的任务不是把图片直接贴入 PPT，也不是用自动描摹生成零散路径，而是理解架构图的完整数学与模块语义，使用 **PowerPoint 原生可编辑形状（Shapes）与原生文本框组合（Text Boxes）** 100% 重新构建整张图。
+
+### 一、核心原则：Semantic Reconstruction（语义重构）
+请首先识别草图中的 12 类结构要素：
+1. 左、中、右三大功能分区（`(a)` 最小镜像周期异质图与物理边编码、`(b)` 四通道主客体解耦图 Transformer、`(c)` 客体界面广延性读出与玻尔兹曼多构象汇聚输出）；
+2. 各层模块主框与底部物理距离基子框；
+3. 注意力投影子块（Host/Guest 独立 `Q/K/V`、四通道 `b_τ / g_τ`、`LayerNorm`、`SwiGLU`、`MLP`）；
+4. 主前向数据流实线箭头；
+5. 跨界通道交互边（`HG / GH` 虚线有向边）与顶部多构象汇总虚线路径；
+6. 模块说明短标签与物理截断半径标注；
+7. 分区标题与模块标题；
+8. 全部核心数学变量、张量维度与精简公式；
+9. 科学扁平插图（二维季铵阳离子球棍图、单胞分子筛骨架线框、最小镜像周期格矢小图、物理距离核小曲线、微孔笼内客体跨界注意力截面图）；
+10. 纯白画布背景；
+11. 模块与公式的层级分组（Group）；
+12. 图层前后遮挡关系（Z-Order）。
+
+然后使用 PowerPoint 原生元素重新建立：`Rectangle`、`Rounded Rectangle`、`Circle`、`Capsule`、`Line`、`Arrow`、`Elbow Connector`、`Text Box`、`Group`、`SVG`（仅限独立分子/孔道装饰小图标）。
+
+### 二、页面尺寸、字体与黑白文字硬性规范
+1. **推荐 PPT 页面尺寸**：宽屏双栏比例画布 `34.4 cm × 17.5 cm`（对应期刊双栏通栏宽度 `17.2 cm` 的 2 倍放大设计；PPT 内正文字号 `15~18 pt` 缩印至论文后恰好为 `7.5~9 pt` 黄金出版字号，边框线宽设为 `1.5~2.0 pt`）。
+2. **文字颜色铁律（严禁任何彩色或灰色文字）**：
+   - **全图所有中文、英文、数字、上下标、运算符和希腊字母，只能使用纯黑色 `#000000` 或纯白色 `#FFFFFF` 两种颜色！**
+   - 白色画布与所有浅色填充模块框上的文字及数学公式，**必须 100% 设置为纯黑色 `#000000`**；
+   - 仅当分区标题角标或最终输出框顶部采用深海蓝 `#1F4E78` 实心胶囊底框时，胶囊内部文字设为**纯白色 `#FFFFFF`**；
+   - **绝对禁止出现 `method.jpg` 参考图中的蓝色文字、红色文字、绿色文字或灰色文字！**
+3. **字体与 PowerPoint 原生文本框公式重构规范（严禁使用 PPT 内置“插入→公式”对象）**：
+   | 公式/文本组成部分 | 字体名称与原生实现方式 |
+   |---|---|
+   | 中文模块名与注释 | **宋体（SimSun）**（模块主标题加粗，辅助短注常规） |
+   | 英文算子与专名 | **Times New Roman 正体**（如 `ZeoHGE`, `OSDA`, `MLP`, `LayerNorm`, `SwiGLU`, `Softmax`, `min`, `exp`, `tanh`） |
+   | 标量变量与希腊字母 | **Times New Roman 斜体**（如 *d*, *r*, *u*, *z*, *α*, *ε*, *β*, *s*, *w*, *n*, *N*, *K*, *L*, *H*, *D*, *M*, *ρ*, *τ*, *ϕ*） |
+   | 向量与矩阵符号 | **Times New Roman 粗斜体（Bold Italic）**（如 **x**, **L**, **n**, **h**, **e**, **q**, **k**, **v**, **W**, **g**, **c**, **ξ**, **ϕ**） |
+   | 花体图/集合符号与数域 | **Cambria Math**（如 $\mathcal{G}, \mathcal{V}, \mathcal{E}, \mathcal{S}, \mathcal{N}$ 以及实数空间 $\mathbb{R}$、示性函数 $\mathbb{I}$） |
+   | 正体上下标与通道标识 | **Times New Roman 正体**，独立文本框、字号为主体的 **65%**（如 `H`, `G`, `HH`, `GG`, `HG`, `GH`, `OSDA`, `Si`, `init`, `ctx`, `eff`, `Bessel`, `vdW`） |
+   | 变量上下标（如 $i, j, g, u, k, (0), (l), (l,h), (L)$） | **Times New Roman 斜体**（数字与括号正体），独立文本框、字号为主体的 **65%**，手动微调至精准角标位置 |
+   | 顶标符号（如 $\tilde{\boldsymbol{h}}, \hat{\boldsymbol{h}}, \bar{\alpha}, \bar{\boldsymbol{h}}, \hat{E}$） | **独立原生字符文本框**（`~`, `^`, `¯`），置于对应字母正上方居中 |
+   - **组合要求**：每一条独立数学式（例如 $d_{ij}$ 最小镜像公式、$\boldsymbol{h}_i^{(0)}$ 嵌入公式、$\alpha_{ij}^{(l,h)}$ 注意力公式、$\boldsymbol{c}_g$ 与 $\varepsilon_g$ 界面读出公式、$\hat{E}^{(\mathrm{OSDA})}/\hat{E}^{(\mathrm{Si})}$ 双单位公式、$w_k$ 玻尔兹曼公式）均须组合为一个独立 `Group`，方便整体对齐和随时展开编辑单个字符。
+
+### 三、全文统一配色表（与图 1、图 3 完全一致）
+| 语义类别 | 填充颜色 (Fill) | 边框颜色 (Stroke) | 文字颜色 (Text) | 对应架构元素 |
+|---|---|---|---|---|
+| 画布背景 | `#FFFFFF` | 无 | `#000000` | 纯白底色 |
+| 无机分子筛骨架支路 ($\mathcal{V}_{\mathrm{H}}$) | `#E8EEF5` | `#4A7C9B` | `#000000` | 骨架输入、异质图下部骨架节点、`HH` 边、$\boldsymbol{W}_{Q/K/V,\mathrm{H}}$ 投影块 |
+| 有机客体分子支路 ($\mathcal{V}_{\mathrm{G}}$) | `#E3F2EE` | `#1B9E77` | `#000000` | 客体输入、异质图上部客体节点、`GG` 边、$\boldsymbol{W}_{Q/K/V,\mathrm{G}}$ 投影块 |
+| 主客体跨界通道与解耦核心 | `#EDEAF6` | `#7570B3` | `#000000` | `HG / GH` 跨界交互边、四通道偏置/门控注意力汇聚块、`SwiGLU` 更新块 |
+| 物理距离基 & 多构象玻尔兹曼池化 | `#FDF3E1` | `#C88A04` | `#000000` | 左下物理距离基编码框、右上/右端玻尔兹曼池化模块 |
+| 空间碰撞门控指示 ($s_k \le 0$) | `#FCECE3` | `#D95F02` | `#000000` | 碰撞惩罚输入项标注 |
+| 客体界面广延读出与最终输出 | `#DCE6F1`（深徽章 `#1F4E78`） | `#1F4E78` | `#000000`（深徽章 `#FFFFFF`） | 孔壁界面上下文 $\boldsymbol{c}_g$、原子贡献 $\varepsilon_g$ 与双单位结合能输出框 |
+| 异质图外容器与辅助框 | `#F5F7FA` | `#8C97A4` | `#000000` | 周期异质图 $\mathcal{G}=(\mathcal{V},\mathcal{E})$ 大底框、分区虚线外框 |
+
+### 四、论文方法章核心公式与符号权威核对清单（纠错基准）
+若 AI 草图存在任何上下标偏差或字符粘连，重构 PPT 时必须严格按以下 `manuscript_ZeoHGE.tex` 原文公式纠正：
+1. **单胞最小镜像距离**：$d_{ij} = \min_{\boldsymbol{n}\in\{-1,0,1\}^3}\|\boldsymbol{x}_j - \boldsymbol{x}_i + \boldsymbol{n}\boldsymbol{L}\|_2$（晶格矩阵 $\boldsymbol{L}\in\mathbb{R}^{3\times 3}$）
+2. **初始节点表征**：$\boldsymbol{h}_i^{(0)} = \mathrm{MLP}_{\mathrm{init}}([\boldsymbol{e}_{\mathrm{elem}}(z_i)\,\|\,\boldsymbol{e}_{\mathrm{role}}(r_i)\,\|\,\boldsymbol{f}_i^{\mathrm{chem}}]) \in \mathbb{R}^D$
+3. **四通道与截断半径**：$\tau \in \{\mathrm{HH}, \mathrm{GG}, \mathrm{HG}, \mathrm{GH}\}$（同相 $r_c = 5.0\;\text{\AA}$，跨界 $r_c = 8.0\;\text{\AA}$）
+4. **物理边特征**：包络 $u(d_{ij}; r_c^{(\tau)})$，球贝塞尔基 $\phi_m^{\mathrm{Bessel}}(d_{ij})$，有界范德华项 $\boldsymbol{\phi}^{\mathrm{vdW}}(d_{ij}) = \mathbb{I}_{\tau\in\{\mathrm{HG},\mathrm{GH}\}}[\tanh(\rho_{ij}^6), \tanh(\rho_{ij}^{12})]^{\mathrm{T}}$，拼接为 $\boldsymbol{e}_{ij}\in\mathbb{R}^{M+2}$
+5. **主客体解耦投影与门控注意力**：
+   - $\tilde{\boldsymbol{h}}_i^{(l)} = \mathrm{LayerNorm}(\boldsymbol{h}_i^{(l)})$，$\phi(i)\in\{\mathrm{H},\mathrm{G}\}$
+   - $\boldsymbol{q}_i^{(l,h)} = \boldsymbol{W}_{Q,\phi(i)}^{(l,h)}\tilde{\boldsymbol{h}}_i^{(l)}$，$\boldsymbol{k}_j^{(l,h)} = \boldsymbol{W}_{K,\phi(j)}^{(l,h)}\tilde{\boldsymbol{h}}_j^{(l)}$，$\boldsymbol{v}_j^{(l,h)} = \boldsymbol{W}_{V,\phi(j)}^{(l,h)}\tilde{\boldsymbol{h}}_j^{(l)}$
+   - $z_{ij}^{(l,h)} = \frac{(\boldsymbol{q}_i^{(l,h)})^{\mathrm{T}}\boldsymbol{k}_j^{(l,h)}}{\sqrt{d_h}} + b_\tau^{(l,h)}(\boldsymbol{e}_{ij})$，包络分段归一化权重 $\alpha_{ij}^{(l,h)}$
+   - 门控消息与残差前馈：$\sum_{j\in\mathcal{N}(i)} \alpha_{ij}^{(l,h)}(\boldsymbol{v}_j^{(l,h)}\odot \boldsymbol{g}_\tau^{(l,h)}(\boldsymbol{e}_{ij}))$，`LayerNorm + SwiGLU` 输出 $\boldsymbol{h}_i^{(L)}$
+6. **客体界面结合能广延性读出**：
+   - 孔壁限域上下文（仅 `GH` 通道）：$\boldsymbol{c}_g = \sum_{u\in\mathcal{N}_{\mathrm{H}}(g)} \bar{\alpha}_{gu}\,\mathrm{MLP}_{\mathrm{ctx}}([\boldsymbol{h}_u^{(L)}\,\|\,\boldsymbol{e}_{gu}])$
+   - 客体原子能量贡献：$\varepsilon_g = \mathrm{MLP}_{\mathrm{E}}([\boldsymbol{h}_g^{(L)}\,\|\,\boldsymbol{c}_g])$
+   - 双单位结合能：$\hat{E}^{(\mathrm{OSDA})} = \frac{1}{n_{\mathrm{OSDA}}}\sum_{g\in\mathcal{V}_{\mathrm{G}}}\varepsilon_g$，$\hat{E}^{(\mathrm{Si})} = \frac{1}{N_{\mathrm{Si}}}\sum_{g\in\mathcal{V}_{\mathrm{G}}}\varepsilon_g$
+7. **多构象玻尔兹曼汇聚**：集合 $\mathcal{S}=\{\mathcal{G}_k\}_{k=1}^K$，$w_k = \frac{\exp(-\beta E_k + s_k)}{\sum_{k'=1}^K \exp(-\beta E_{k'} + s_{k'})}$，输出 $\hat{E}_{\mathrm{eff}}^{(\mathrm{OSDA})}$ 与 $\hat{E}_{\mathrm{eff}}^{(\mathrm{Si})}$。
+
+### 五、图层顺序与语义分组（Group）规范
+1. **清晰图层栈**：`Background` → `Zone_Regions` → `Module_Containers` → `Graph_Nodes & Molecular_Icons` → `Edges & Flow_Arrows` → `Text_Boxes & Math_Groups` → `Annotations`
+2. **标准 Group 树结构**：
+   - `Group_ZoneA_MIC_Graph`
+     - `Group_Input_Guest_OSDA`
+     - `Group_Input_Host_Zeolite`
+     - `Group_HeteroGraph_Container`（内部的节点圆圈与 `HH/GG/HG/GH` 有向边全部用原生 Shape 与 Connector 构建！）
+     - `Group_Physics_EdgeBasis`
+   - `Group_ZoneB_Decoupled_Transformer`
+     - `Group_Phase_QKV_Projections`
+     - `Group_Channel_Bias_Gate_Attention`
+     - `Group_SwiGLU_FFN`
+   - `Group_ZoneC_Interfacial_Readout_And_Output`
+     - `Group_Pore_CrossAttention_Diagram`
+     - `Group_Extensive_DualUnit_Readout`
+     - `Group_Boltzmann_Ensemble_Output`
+3. **图形实现划分**：异质图 $\mathcal{G}=(\mathcal{V},\mathcal{E})$ 中的全部节点圆圈、特征向量条块、连接箭头、物理曲线示意框以及所有网络模块框，**必须 100% 使用 PowerPoint 原生 Shape 重画**；仅最左侧的季铵阳离子分子与分子筛笼骨架示意图可使用干净扁平的可编辑矢量 `SVG`（或原生球棍 Shape 组合）。
+
+### 六、最终交付物清单
+完成后请一并提供：
+1. 可完全独立编辑的 `.pptx` 文件；
+2. 页面尺寸与双栏无损导出说明；
+3. 中英文字体与数学角标字号规范表；
+4. Hex 配色核对表（确保文字仅含 `#000000` 与 `#FFFFFF`）；
+5. `Group` 分组层级说明；
+6. 哪些局部结构使用了 `SVG`；
+7. 哪些核心图结构与数学公式使用了 PowerPoint 原生 `Shape` 与 `Text Box` 组合。

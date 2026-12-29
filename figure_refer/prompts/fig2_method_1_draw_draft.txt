@@ -1,0 +1,119 @@
+你现在是一名“顶级学术论文可视化设计专家 + 科学插图设计师 + PowerPoint 矢量图重构专家”，熟悉《中国科学：技术科学》、IEEE Transactions、Elsevier、Information Fusion、Nature Communications、NeurIPS、ICML、ICLR 等顶刊与顶会中的深度学习模型架构图（Method Architecture Diagram）设计。
+
+我的目标不是简单生成一张好看的图片，而是建立一套完整的论文配图工作流：
+论文原文 → 科学逻辑解析 → 图示信息架构 → 视觉风格设计 → AI 视觉草图 → 可编辑 PowerPoint 重构 → 最终论文图。
+
+我会提供以下材料：
+
+【A. 论文原文】
+论文题目：《面向分子筛有机结构导向剂筛选的主客体解耦多构象周期图神经网络》
+第 2 章“方法”核心架构原文与精确数学定义摘录如下（同时我也上传了完整论文原文 `manuscript_ZeoHGE.tex`）：
+1. 问题建模：给定分子筛与 OSDA 单晶胞三维复合物结构（晶格基矢矩阵 L ∈ R^{3×3}），将其建模为周期异质图 G = (V, E)，节点集合划分为无机分子筛骨架子集 V_H 与有机 OSDA 客体子集 V_G（V = V_H ∪ V_G，V_H ∩ V_G = ∅）；同一主客体配对经分子对接生成的 K 个未优化候选构象记为多构象集合 S = {G_k}_{k=1}^K。单胞内独立客体分子数为 n_OSDA，骨架硅原子数为 N_Si。
+2. 最小镜像周期性异质图与物理特征编码（2.1 节）：
+   - 单胞最小镜像距离（无需扩建 3×3×3 超胞）：
+     d_{ij} = min_{n ∈ {-1,0,1}^3} ||x_j - x_i + n L||_2
+   - 四类有向交互通道：骨架内部 HH、客体内部 GG（同相共价截断 r_c = 5.0 Å），客体至骨架 HG、骨架至客体 GH（主客体跨界截断 r_c = 8.0 Å），构建有向周期边集合 E。
+   - 节点初始嵌入（融合元素种类 e_elem(z_i)、五类相态角色 e_role(r_i)［骨架硅、骨架氧、客体季铵氮中心 N+、客体其余重原子、客体氢原子］与 RDKit 局部化学电性 f_i^chem）：
+     h_i^(0) = MLP_init([e_elem(z_i) || e_role(r_i) || f_i^chem]) ∈ R^D
+   - 边物理几何表征：采用多项式平滑截断包络 u(d_{ij}; r_c^(τ)) 耦合 M 阶正交球贝塞尔径向基 ϕ_m^Bessel(d_{ij})，并在 HG/GH 跨界通道叠加带 tanh 平滑有界形式的范德华吸引-排斥项 ϕ^vdW(d_{ij}) = I_{τ ∈ {HG,GH}} [tanh(ρ_{ij}^6), tanh(ρ_{ij}^{12})]^T（ρ_{ij} = d_0 / (d_{ij} + ε_d)），拼接构成边特征 e_{ij} ∈ R^{M+2}。
+3. ZeoHGE 四通道主客体解耦编码器（2.2 节前半部分）：
+   - 由 L 层主客体解耦多头图 Transformer 堆叠构成（每层 H 个注意力头，单头维度 d_h = D/H）。
+   - 相态独立线性投影：对 LayerNorm 后的特征 h̃_i^(l)，按相态 ϕ(i) ∈ {H, G} 分别采用专属矩阵计算 q_i^(l,h) = W_{Q,ϕ(i)}^(l,h) h̃_i^(l)、k_j^(l,h) = W_{K,ϕ(j)}^(l,h) h̃_j^(l)、v_j^(l,h) = W_{V,ϕ(j)}^(l,h) h̃_j^(l)。
+   - 四通道专用径向偏置 b_τ^(l,h)(e_{ij}) 与边门控调制向量 g_τ^(l,h)(e_{ij})（τ ∈ {HH, GG, HG, GH}）：
+     z_{ij}^(l,h) = (q_i^(l,h))^T k_j^(l,h) / sqrt(d_h) + b_τ^(l,h)(e_{ij})
+     α_{ij}^(l,h) = u(d_{ij}; r_c^(τ)) exp(z_{ij}^(l,h)) / Σ_{j' ∈ N(i)} u(d_{ij'}; r_c^(τ')) exp(z_{ij'}^(l,h))
+   - 边门控调制与 SwiGLU 残差前馈更新：
+     ĥ_i^(l) = h_i^(l) + W_O^(l) ||_{h=1}^H Σ_{j ∈ N(i)} α_{ij}^(l,h) (v_j^(l,h) ⊙ g_τ^(l,h)(e_{ij}))
+     h_i^(l+1) = ĥ_i^(l) + SwiGLU^(l)(LayerNorm(ĥ_i^(l)))
+4. 客体界面结合能广延性读出与多构象池化衔接（2.2 节后半部分 & 2.3 节）：
+   - 为剥离占晶胞 80%~92% 的纯硅骨架自能背景，仅针对客体原子 g ∈ V_G 抽取其在 GH 跨界通道上的归一化注意力 ᾱ_{gu}（u ∈ N_H(g)），构造孔壁限域上下文 c_g：
+     c_g = Σ_{u ∈ N_H(g)} ᾱ_{gu} MLP_ctx([h_u^(L) || e_{gu}])
+   - 回归每个客体原子的局域结合能贡献 ε_g = MLP_E([h_g^(L) || c_g])，并执行热力学广延性双单位归一化求和：
+     Ê^(OSDA) = (1 / n_OSDA) Σ_{g ∈ V_G} ε_g，   Ê^(Si) = (1 / N_Si) Σ_{g ∈ V_G} ε_g
+   - 对同一配对的 K 个未优化构象输出 {E_k, h̄_k, ξ_k}_{k=1}^K，进一步经顶层空间碰撞惩罚玻尔兹曼池化 w_k = Softmax_k(-β E_k + s_k) 聚合得到体系有效结合能 Ê_eff^(OSDA) 与 Ê_eff^(Si)，同时直接导出原子能量贡献 ε_g 与桥氧注意力 ᾱ_{gu} 支持物理可解释性分析。
+
+【B. 风格参考图】
+我上传的参考图 `method.jpg`。
+参考图主要用于借鉴其**经典的双支路输入 → 中心异质交互图 + 底部物理几何先验上馈 → 并行解耦注意力层 → 界面特征交互可视化 → 最终汇聚输出（含顶部虚线跨模块协同弧线）的水平双栏排版框架**：
+1. 借鉴它“左侧上下双相输入（上路客体分子、下路受体/骨架结构）+ 特征维度紧凑标注 → 中左部异质二分交互图容器 + 正下方物理几何约束框向上输入 → 中部上下双路注意力编码块 → 右部界面接触空间示意图 → 最右端最终输出”的精妙空间节奏；
+2. **极其重要的排他与纠偏要求**：
+   - **严禁照搬参考图中的任何具体图标、蛋白质绸带/表面 3D 渲染或公式符号**（严禁出现 Ligand RDKit conformer、Receptor protein ribbon、SE(3)-equivariant GMNs、Ψ(·)、keypoints Y ∈ R^{3×K}、torsion angles 等蛋白质对接内容！全部必须替换为我们论文的**分子筛单晶胞无机硅氧骨架 V_H** 与 **季铵盐 OSDA 有机客体 V_G**）；
+   - **严禁模仿参考图中的彩色文字**！参考图中大量使用了蓝色文字、暗红色文字和绿色公式符号，而在我们的图中，**全部文字和数学公式必须严格只用纯黑色 `#000000`（以及深色实心胶囊标题内的纯白色 `#FFFFFF`）**！
+
+【C. 图的用途】
+Figure 编号：
+图 2（Figure 2）
+主要用途：
+插入论文 **第 2 章 方法（Section 2）** 开头，采用**双栏通栏排版**（`figure*`，宽度 `17.2 cm`），全面清晰地展示 `ZeoHGE` 的完整模型架构逻辑、数据流向、核心物理机制以及精确的核心数学符号与精简公式（涵盖单胞最小镜像四通道周期异质图构建、有界范德华物理边编码、四通道主客体解耦图 Transformer、客体界面广延性读出以及多构象玻尔兹曼池化汇总）。
+
+【D. 我的特殊要求（硬性铁律）】
+1. **文字颜色铁律（最高优先级）**：**全图所有文字、模块标题、变量标签、上下标与数学公式只能出现纯黑色 `#000000` 和纯白色 `#FFFFFF` 两种颜色！** 白底和所有浅色模块底框上的文字与公式一律使用**纯黑色 `#000000`**；仅在深海蓝 `#1F4E78` 实心标题胶囊内可使用**纯白色 `#FFFFFF`**。**绝不允许出现参考图中那种蓝色字体、红色字体、绿色字体或灰色字体！**
+2. **图内语言与术语规范**：图中说明文字统一使用规范精炼的**中文**，保留标准英文专名（`ZeoHGE`、`OSDA`、`Transformer`、`MLP`、`LayerNorm`、`SwiGLU`、`Softmax`、`RDKit`）；严禁出现“弛豫”，统一使用“结构优化 / 未优化”。
+3. 不要使用复杂光泽 3D 渲染（尤其不要画 3D 光泽蛋白质表面），分子筛孔道晶胞与季铵盐客体分子均采用清晰、克制的 2D 扁平科研矢量图（Flat Vector Ball-and-Stick & Zeolite Framework Wireframe）。
+4. 人工智能顶会、IEEE Transactions 与《中国科学：技术科学》双栏出版级风格。
+5. 数学符号必须 100% 与正文第 2 章公式统一（主客体下标用正体 `H`、`G`，通道用 `τ ∈ {HH, GG, HG, GH}`），展示最核心的张量维度与关键公式，不堆砌冗长推导。
+
+请按照以下四个阶段推进工作：
+
+### 第一阶段：科学逻辑解析
+首先不要直接画图。阅读论文方法章原文与参考图排版，回答：
+1. `ZeoHGE` 模型架构图最核心要向读者讲清楚的“解耦与界面聚焦”科学逻辑是什么？
+2. 读者顺着从左到右的数据流阅读完这张图后，必须理解哪四个核心计算环节？
+3. 哪些核心变量、张量维度、注意力门控与读出公式（如 $\mathcal{G}=(\mathcal{V}_{\mathrm{H}}\cup\mathcal{V}_{\mathrm{G}},\mathcal{E})$、$d_{ij}$、$\boldsymbol{h}_i^{(0)}$、$\boldsymbol{e}_{ij}$、$\alpha_{ij}^{(l,h)}$、$\boldsymbol{g}_\tau^{(l,h)}$、$\bar{\alpha}_{gu}$、$\boldsymbol{c}_g$、$\varepsilon_g$、$\hat{E}^{(\mathrm{OSDA})}/\hat{E}^{(\mathrm{Si})}$、$w_k$、$\hat{E}_{\mathrm{eff}}$）必须准确呈现在图中？
+4. 哪些展开式（如 5 阶多项式包络的完整代数系数项、排序损失违背量 $v_{ab}$ 的展开细节）应当省略以避免架构图拥挤？
+
+### 第二阶段：沿用全文统一视觉系统
+严格沿用与图 1 完全一致的低饱和科研配色规范：
+- 无机分子筛骨架支路（Host $\mathcal{V}_{\mathrm{H}}$，`HH` 通道）：浅填充 `#E8EEF5`，深边框 `#4A7C9B`（钢蓝色系）
+- 有机客体分子支路（Guest $\mathcal{V}_{\mathrm{G}}$，`GG` 通道）：浅填充 `#E3F2EE`，深边框 `#1B9E77`（青翠绿系）
+- 主客体跨界通道与解耦编码器（`HG / GH` 跨界交互 & Decoupled Transformer）：浅填充 `#EDEAF6`，深边框 `#7570B3`（低饱和紫罗兰系）
+- 底部物理距离基先验模块 & 顶部多构象玻尔兹曼汇聚支路：浅填充 `#FDF3E1`，深边框 `#C88A04`（暖琥珀系）
+- 局部空间碰撞指示（$s_k \le 0$）：浅填充 `#FCECE3`，深边框 `#D95F02`（珊瑚橙红系）
+- 客体界面广延读出与最终双单位能量输出框：浅填充 `#DCE6F1`，深边框 `#1F4E78`（深海蓝系；实心标题徽章 `#1F4E78` 内用纯白字 `#FFFFFF`）
+- 中性分组底框：浅填充 `#F5F7FA`，边框 `#8C97A4`，大背景纯白 `#FFFFFF`；**除深海蓝实心胶囊内纯白字外，全图其余所有文字与数学公式 100% 纯黑 `#000000`**。
+
+### 第三阶段：生成精确布局的草图（借鉴 `method.jpg` 空间排版，100% 替换为 ZeoHGE 内容）
+请按如下左至右（`(a)` → `(b)` → `(c)`）精确对应的模块化布局方案描述细节并生成双栏通栏草图（16:9 宽屏画布，裁切后完美适配双栏宽度）：
+
+- **左区 `(a) 最小镜像周期异质图与物理边编码`（约占画布宽度 36%，对标 `method.jpg` 左侧上下双输入 + 中左二分图框 + 正下方物理约束上馈框）**：
+  1. **最左侧上下双相输入**：
+     - **上支路（有机客体 $\mathcal{V}_{\mathrm{G}}$）**：绘制扁平二维季铵阳离子球棍矢量小图（高亮 $\mathrm{N}^+$ 中心、碳重原子与外围氢），纯黑文字标注 `有机客体 OSDA` $\mathcal{V}_{\mathrm{G}}$、单胞坐标 $\boldsymbol{x}_g \in \mathbb{R}^3$、初始特征 $\boldsymbol{h}_g^{(0)} \in \mathbb{R}^D$；
+     - **下支路（无机骨架 $\mathcal{V}_{\mathrm{H}}$）**：绘制单晶胞纯硅分子筛微孔笼骨架扁平矢量线框图（含骨架 $\mathrm{Si}$ 与桥氧 $\mathrm{O}$，标注晶格矩阵 $\boldsymbol{L}\in\mathbb{R}^{3\times 3}$，`免超胞扩建`），纯黑文字标注 `分子筛无机骨架` $\mathcal{V}_{\mathrm{H}}$、单胞坐标 $\boldsymbol{x}_u \in \mathbb{R}^3$、初始特征 $\boldsymbol{h}_u^{(0)} \in \mathbb{R}^D$；
+     - 节点嵌入简式（纯黑）：$\boldsymbol{h}_i^{(0)} = \mathrm{MLP}_{\mathrm{init}}([\boldsymbol{e}_{\mathrm{elem}}\|\boldsymbol{e}_{\mathrm{role}}\|\boldsymbol{f}_i^{\mathrm{chem}}])$（`5 类相态角色 + RDKit 电性`）。
+  2. **中左部异质图圆角容器**：`四通道周期异质图` $\mathcal{G}=(\mathcal{V},\mathcal{E})$
+     - 容器上半部绘制客体节点子图与实线同相有向边 $\mathrm{GG}$（$r_c=5.0\;\text{\AA}$）；
+     - 容器下半部绘制骨架节点子图与实线同相有向边 $\mathrm{HH}$（$r_c=5.0\;\text{\AA}$）；
+     - 上下子图之间绘制紫罗兰色虚线/点划线双向跨界交互边 $\mathrm{HG}$ 与 $\mathrm{GH}$（$r_c=8.0\;\text{\AA}$）。
+  3. **异质图正下方物理边编码模块（对标 `method.jpg` 底部向上指入图框的几何先验框，向上箭头标 $\boldsymbol{e}_{ij}\in\mathbb{R}^{M+2}$）**：
+     - 标题：`单胞最小镜像距离与物理距离基`
+     - 内含单胞周期边界最小镜像格矢 $\boldsymbol{n}\in\{-1,0,1\}^3$ 小示意图 + 包络贝塞尔与有界 vdW 曲线小图标；
+     - 纯黑简明公式：$d_{ij} = \min_{\boldsymbol{n}}\|\boldsymbol{x}_j-\boldsymbol{x}_i+\boldsymbol{n}\boldsymbol{L}\|_2$，边特征 $\boldsymbol{e}_{ij} = [\boldsymbol{\phi}^{\mathrm{Bessel}}(d_{ij})\,\|\,\boldsymbol{\phi}^{\mathrm{vdW}}(d_{ij})]$（含包络 $u(d_{ij};r_c^{(\tau)})$ 与 $\tanh(\rho_{ij}^6), \tanh(\rho_{ij}^{12})$）。
+
+- **中区 `(b) 四通道主客体解耦图 Transformer（×L 层）`（约占画布宽度 28%，对标 `method.jpg` 中部并行注意力模块与特征传递）**：
+  - 展示上下相态解耦投影与四通道门控注意力核心结构框：
+    - 上路客体专属投影 $\boldsymbol{W}_{Q,\mathrm{G}}, \boldsymbol{W}_{K,\mathrm{G}}, \boldsymbol{W}_{V,\mathrm{G}}$ 与下路骨架专属投影 $\boldsymbol{W}_{Q,\mathrm{H}}, \boldsymbol{W}_{K,\mathrm{H}}, \boldsymbol{W}_{V,\mathrm{H}}$（前置 `LayerNorm`）；
+    - 中央融合四通道专用径向偏置 $b_\tau(\boldsymbol{e}_{ij})$ 与边门控调制向量 $\boldsymbol{g}_\tau(\boldsymbol{e}_{ij})$（$\tau\in\{\mathrm{HH,GG,HG,GH}\}$）；
+    - 纯黑核心注意力与更新简式：
+      - $\alpha_{ij}^{(l,h)} \propto u(d_{ij})\exp\!\big(\boldsymbol{q}_i^{\mathrm{T}}\boldsymbol{k}_j/\sqrt{d_h} + b_\tau(\boldsymbol{e}_{ij})\big)$
+      - 门控聚合：$\sum_{j\in\mathcal{N}(i)} \alpha_{ij}\big(\boldsymbol{v}_j \odot \boldsymbol{g}_\tau(\boldsymbol{e}_{ij})\big)$ → `LayerNorm + SwiGLU` 残差前馈；
+  - 向右输出解耦后的第 $L$ 层高层表征：上支路客体特征 $\boldsymbol{h}_g^{(L)} \in \mathbb{R}^D$，下支路骨架特征 $\boldsymbol{h}_u^{(L)} \in \mathbb{R}^D$。
+
+- **右区 `(c) 客体界面广延性读出与多构象聚合输出`（约占画布宽度 36%，对标 `method.jpg` 右侧界面特征汇聚 + 顶部协同弧线汇入最终输出）**：
+  1. **客体界面限域上下文与原子能量分解面板**：
+     - 扁平科学示意图：分子筛八元环微孔笼横截面内包裹季铵盐客体分子，**仅高亮孔壁桥氧原子 $u\in\mathcal{N}_{\mathrm{H}}(g)$ 指向客体原子 $g\in\mathcal{V}_{\mathrm{G}}$ 的 `GH` 通道跨界注意力连线 $\bar{\alpha}_{gu}$**，并在客体各原子上呈现局域结合能贡献 $\varepsilon_g$（旁边附简短标签：`剥离纯硅骨架自能背景`）；
+     - 纯黑核心读出公式：
+       - $\boldsymbol{c}_g = \sum_{u\in\mathcal{N}_{\mathrm{H}}(g)} \bar{\alpha}_{gu}\,\mathrm{MLP}_{\mathrm{ctx}}([\boldsymbol{h}_u^{(L)}\|\boldsymbol{e}_{gu}])$
+       - $\varepsilon_g = \mathrm{MLP}_{\mathrm{E}}([\boldsymbol{h}_g^{(L)}\|\boldsymbol{c}_g])$
+       - 单构象双单位广延求和：$\hat{E}^{(\mathrm{OSDA})} = \frac{1}{n_{\mathrm{OSDA}}}\sum_{g\in\mathcal{V}_{\mathrm{G}}}\varepsilon_g$，$\hat{E}^{(\mathrm{Si})} = \frac{1}{N_{\mathrm{Si}}}\sum_{g\in\mathcal{V}_{\mathrm{G}}}\varepsilon_g$。
+  2. **顶部多构象协同支路汇入最右端最终输出框（呼应 `method.jpg` 顶部跨图虚线路径汇入最右侧模块）**：
+     - 从左侧输入端引出一条清晰的顶部多构象集合路径（标注同一主客体 $K$ 个未优化对接构象集合 $\mathcal{S}=\{\mathcal{G}_k\}_{k=1}^K$ 与最短接触统计量 $\boldsymbol{\xi}_k$），与单构象读出能量 $E_k$、客体池化表征 $\bar{\boldsymbol{h}}_k$ 一同汇入最右侧的 **`碰撞惩罚玻尔兹曼池化与最终输出` 模块**：
+     - 纯黑简明公式：$w_k = \mathrm{Softmax}_k(-\beta E_k + s_k)$（$s_k \le 0$），最终输出体系有效双单位结合能 $\hat{E}_{\mathrm{eff}}^{(\mathrm{OSDA})}$、$\hat{E}_{\mathrm{eff}}^{(\mathrm{Si})}$ 以及原子级可解释性谱（$\varepsilon_g, \bar{\alpha}_{gu}$）。
+
+### 第四阶段：确认最终草图
+生成草图并严格对照以下科研论文配图约束自检，供我确认并提出微调意见，确认无误后再进入 PowerPoint 原生矢量重构阶段：
+1. **Overall Style & Background**：纯白背景 `#FFFFFF`，无装饰纹理或发光粒子；采用 IEEE Transactions / Nature Communications / NeurIPS 级扁平矢量科学架构风格，图形元素丰富（单胞骨架、季铵分子、异质二分图、物理核曲线、孔道跨界注意力截面图）且整洁克制。
+2. **Text Color Iron Rule**：**100% 检查全图每一处中文、英文和数学公式——白底与浅色填充框上必须全部为纯黑色 `#000000`（深海蓝 `#1F4E78` 实心胶囊标题内为纯白色 `#FFFFFF`），彻底杜绝参考图 `method.jpg` 中的彩色蓝字/红字/绿字！**
+3. **Layout & Arrow Semantics**：严格对齐，保持充足留白；主前向特征流使用统一粗细的实线箭头，跨模块辅助/多构象汇总流使用清晰虚线箭头，全部采用水平、垂直或标准直角折线连接，绝不交叉缠绕。
+4. **PowerPoint Reconstruction Compatibility**：所有模块容器、分层堆叠块、节点圆圈与箭头均采用易被 PowerPoint 原生 Shape 精确重建的几何形状，文字与图形完全分离、零重叠。
+
+现在请完成上述四个阶段的分析，并生成双栏通栏排版的图 2（`ZeoHGE` 模型架构图）视觉草图。

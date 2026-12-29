@@ -23,8 +23,11 @@ from .paper_plots import (
     plot_fig3_ablation_and_manifold,
     plot_fig4_ensemble_and_k_sensitivity,
     plot_fig5_interpretability,
+    plot_fig5_screening_funnel_and_pareto,
+    plot_fig6_gulp_verification_and_top6,
     plot_fig6_screening_funnel_and_pareto,
     plot_fig7_gulp_verification_and_stars,
+    plot_fig7_interpretability,
 )
 
 __all__ = [
@@ -45,6 +48,9 @@ __all__ = [
     "plot_fig2_benchmark_ood",
     "plot_fig3_ablation_and_manifold",
     "plot_fig4_ensemble_and_k_sensitivity",
+    "plot_fig5_screening_funnel_and_pareto",
+    "plot_fig6_gulp_verification_and_top6",
+    "plot_fig7_interpretability",
     "plot_fig5_interpretability",
     "plot_fig6_screening_funnel_and_pareto",
     "plot_fig7_gulp_verification_and_stars",

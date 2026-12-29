@@ -35,7 +35,7 @@ PALETTE: Dict[str, str] = {
     "steel": "#4A7C9B",       # 钢蓝
     "slate": "#596575",       # 石板灰（中性基线）
     "light_gray": "#D9E1E8",  # 浅灰（网格与辅助底色）
-    "dark_text": "#1E242B",   # 深炭黑正文
+    "dark_text": "#000000",   # 纯黑正文（期刊定稿铁律）
 }
 
 PALETTE_CYCLE: List[str] = [
@@ -49,10 +49,11 @@ PALETTE_CYCLE: List[str] = [
 ]
 
 _FONT_CANDIDATES_CJK_PREFERRED_SERIF = [
-    "SimSun",
     "Noto Serif CJK SC",
-    "Songti SC",
+    "STZhongsong",
     "STSong",
+    "SimSun",
+    "Songti SC",
     "AR PL UMing CN",
 ]
 
@@ -213,6 +214,7 @@ def setup_journal_style(
     """
     extra_dirs = [
         Path(font_cache_dir),
+        Path.home() / ".cache" / "zeohge_fonts",
         Path("/usr/local/share/fonts/zeohge"),
         Path("/usr/share/fonts/opentype/noto"),
         Path("/usr/share/fonts/truetype/noto"),
@@ -285,9 +287,11 @@ def setup_journal_style(
             "axes.spines.right": False,
             "axes.edgecolor": PALETTE["dark_text"],
             "axes.labelcolor": PALETTE["dark_text"],
+            "axes.titlecolor": PALETTE["dark_text"],
             "xtick.color": PALETTE["dark_text"],
             "ytick.color": PALETTE["dark_text"],
             "text.color": PALETTE["dark_text"],
+            "legend.labelcolor": PALETTE["dark_text"],
             "grid.color": PALETTE["light_gray"],
             "grid.linestyle": "--",
             "grid.linewidth": 0.55,

@@ -1,0 +1,96 @@
+你是一名顶刊 PowerPoint 科学绘图与矢量语义重构专家。
+我会提供一张已经确认视觉布局与科学内容的论文 **图 3（`ZeoHGE` 两阶段渐进微调与空间碰撞门控玻尔兹曼池化机制图，借鉴 `two_stage_train.jpg` 上下双圆角面板排版）** 的视觉草图图片。
+
+你的任务不是简单插入位图，也不是用自动描摹生成杂乱路径，而是基于论文方法语义，使用 **PowerPoint 原生可编辑形状（Shapes）与原生文本框组合（Text Boxes）** 100% 重新构建整张图。
+
+### 一、核心原则：Semantic Reconstruction（语义重构）
+请首先识别草图中的 12 类结构要素：
+1. 外层圆角虚线总容器以及上下堆叠的两个大圆角面板 `(a)` 与 `(b)`；
+2. 面板内部的功能模块框与物理机制虚线子框；
+3. 子支路模块（神经特征碰撞门控支路、物理短程排斥支路、可学习逆温度支路、分层学习率标注胶囊）；
+4. 构象扰动宽箭头（Block Arrows）与前向推理实线箭头；
+5. 阶段间预训练权重迁移虚线箭头与联合损失反向监督虚线连接线；
+6. 阶段状态与分层学习率短标签；
+7. `(a)`、`(b)` 面板主标题及各子模块标题；
+8. 刚体扰动、碰撞惩罚 $s_k$、逆温度 $\beta$、玻尔兹曼权重 $w_k$ 与联合损失 $\mathcal{L}$ 等核心数学表达式；
+9. 科学扁平插图（微孔笼内平衡态客体 $\mathcal{G}^*$、刚体平移旋转姿态 $\mathcal{G}_k$、含孔壁碰撞穿模的多构象集合 $\mathcal{S}$、碰撞门控阶跃小曲线、$K$ 构象玻尔兹曼权重迷你柱状图）；
+10. 纯白画布背景（确认无任何 PPT 幻灯片页眉标题条或页码）；
+11. 模块与数学公式的语义分组（Group）；
+12. 图层叠加顺序（Z-Order）。
+
+然后使用 PowerPoint 原生元素重新建立：`Rectangle`、`Rounded Rectangle`（实线与虚线边框）、`Circle`、`Capsule`、`Block Arrow`、`Line Arrow`、`Elbow Connector`、`Text Box`、`Group`、`SVG`（仅限独立分子结构装饰小图）。
+
+### 二、页面尺寸、字体与黑白文字硬性规范
+1. **推荐 PPT 页面尺寸**：宽屏双栏比例画布 `34.4 cm × 18.0 cm`（对应期刊双栏通栏版心宽度 `17.2 cm` 的 2 倍无损缩放比例；PPT 内正文字号 `15~18 pt` 缩印后对应出版级 `7.5~9 pt`，边框线宽设为 `1.5~2.0 pt`）。
+2. **文字颜色铁律（严禁灰色字与彩色字）**：
+   - **全图所有中文、英文、数字、希腊字母、上下标与运算符，只能使用纯黑色 `#000000` 或纯白色 `#FFFFFF` 两种颜色！**
+   - 白色画布、浅色圆角面板及所有浅色模块框上的文字与数学公式，**必须 100% 设置为纯黑色 `#000000`**；
+   - 仅当阶段徽章采用深海蓝 `#1F4E78` 实心胶囊底框时，胶囊内部文字设为**纯白色 `#FFFFFF`**；
+   - **绝对禁止照搬 `two_stage_train.jpg` 参考图中的浅灰色文字（如灰色的标签说明）或任何彩色文字！**
+3. **字体与 PowerPoint 原生文本框公式重构规范（严禁使用 PPT“插入→公式”内置公式对象）**：
+   | 公式/文本组成部分 | 字体名称与原生实现方式 |
+   |---|---|
+   | 中文标题与机制说明 | **宋体（SimSun）**（面板 `(a)/(b)` 标题与子模块标题加粗，辅助标注常规） |
+   | 英文算子与专名 | **Times New Roman 正体**（如 `ZeoHGE`, `OSDA`, `MLP`, `Softplus`, `Softmax`, `Huber`, `exp`） |
+   | 标量变量与希腊字母 | **Times New Roman 斜体**（如 *d*, *s*, *w*, *E*, *K*, *n*, *N*, *β*, *κ*, *τ*, *η*, *λ*） |
+   | 向量与旋转/平移量 | **Times New Roman 粗斜体（Bold Italic）**（如 **x**, **R**, **Δt**, **h**, **ξ**） |
+   | 花体集合、图与损失符号 | **Cambria Math**（如 $\mathcal{G}, \mathcal{S}, \mathcal{V}, \mathcal{L}$） |
+   | 正体上下标修饰符 | **Times New Roman 正体**，独立文本框、字号为主体的 **65%**（如 `min`, `q05`, `clash`, `phys`, `c`, `eff`, `OSDA`, `Si`, `Huber`, `rank`, `backbone`, `pool`） |
+   | 变量上下标（如 $k, k', g, 1, *$） | **Times New Roman 斜体**（数字与 `*` 正体），独立文本框、字号为主体的 **65%**，精确对齐角标位置 |
+   | 顶标符号（如 $\tilde{\boldsymbol{x}}, \bar{\boldsymbol{h}}, \tilde{\beta}, \tilde{\kappa}, \hat{E}$） | **独立原生字符文本框**（`~`, `¯`, `^`），置于对应字母正上方居中 |
+   - **组合要求**：每一条数学表达式（如 $\mathcal{S}=\{\mathcal{G}_k\}_{k=1}^K$、$s_k$ 门控公式、$\beta$ 逆温度公式、$w_k$ 玻尔兹曼权重公式、$\hat{E}_{\mathrm{eff}}$ 有效结合能公式、$\mathcal{L}$ 联合损失公式）均须独立组合为一个二级 `Group`，既可整体移动对齐，又可随时展开修改任意字符。
+
+### 三、全文统一配色表（与图 1、图 2 完全一致）
+| 语义类别 | 填充颜色 (Fill) | 边框颜色 (Stroke) | 文字颜色 (Text) | 对应元素 |
+|---|---|---|---|---|
+| 画布背景 & 外层虚线框 | `#FFFFFF` | `#8C97A4`（虚线） | `#000000` | 纯白画布与最外层圆角虚线容器 |
+| 面板 `(a)` / 中性底板 | `#F5F7FA` | `#8C97A4` | `#000000` | 上层面板底框及下层物理不变性虚线子框 |
+| 分子筛孔道壁 ($\mathcal{V}_{\mathrm{H}}$) | `#E8EEF5` | `#4A7C9B` | `#000000` | 八元环微孔笼孔壁横截面环结构 |
+| 合理平衡/扰动客体 ($\mathcal{V}_{\mathrm{G}}$) | `#E3F2EE` | `#1B9E77` | `#000000` | 平衡态客体 $\mathcal{G}^*$、合理候选姿态、高权重优势柱条 |
+| 编码主干与权重迁移 | `#EDEAF6` | `#7570B3` | `#000000` | 第一阶段预训练主干、第二阶段慢学习率共享编码主干（$\eta_{\mathrm{backbone}}$） |
+| 空间碰撞姿态与碰撞门控 ($s_k$) | `#FCECE3` | `#D95F02` | `#000000` | 孔壁原子穿模警示圈、双支路空间碰撞惩罚门控模块、压零碰撞柱条 |
+| 玻尔兹曼池化与逆温度 ($\beta, w_k$) | `#FDF3E1` | `#C88A04` | `#000000` | 可学习逆温度 $\beta$ 与玻尔兹曼加权池化模块（$\eta_{\mathrm{pool}}$）、上层过渡宽箭头 |
+| 有效结合能输出与联合损失 ($\mathcal{L}$) | `#DCE6F1`（深徽章 `#1F4E78`） | `#1F4E78` | `#000000`（深徽章 `#FFFFFF`） | $\hat{E}_{\mathrm{eff}}^{(\mathrm{OSDA})}/\hat{E}_{\mathrm{eff}}^{(\mathrm{Si})}$ 输出框、双单位 `Huber` + 排序损失框 |
+
+### 四、论文 2.3 & 2.4 节核心公式与术语权威核对表（纠错基准）
+若 AI 草图中存在字符模糊或公式简写偏差，重构 PPT 时必须严格按以下 `manuscript_ZeoHGE.tex` 原文标准纠正：
+1. **刚体扰动与碰撞阈值**：$\tilde{\boldsymbol{x}}_g = \boldsymbol{R}_k \boldsymbol{x}_g + \boldsymbol{\Delta t}_k$，局部空间碰撞判据 $d_{\min,k} < d_{\mathrm{clash}}$（论文实验设定 $d_{\mathrm{clash}} = 1.85\;\text{\AA}$），多构象集合 $\mathcal{S} = \{\mathcal{G}_k\}_{k=1}^K$。
+2. **分层学习率关系**：主干网络小学习率 $\eta_{\mathrm{backbone}}$（稳固平衡态物理表征），多构象门控与池化模块较大学习率 $\eta_{\mathrm{pool}} = 10\,\eta_{\mathrm{backbone}}$（快速收敛碰撞惩罚项与逆温度 $\beta$）。
+3. **单构象并行输出三元组**：预测结合能 $E_k = \hat{E}_k^{(\mathrm{OSDA})}$，客体平均表征 $\bar{\boldsymbol{h}}_k = |\mathcal{V}_{\mathrm{G}}|^{-1}\sum_{g\in\mathcal{V}_{\mathrm{G}}}\boldsymbol{h}_{g,k}^{(L)}$，最短接触距离统计量 $\boldsymbol{\xi}_k = [d_{\min,k},\, d_{\mathrm{q05},k}]^{\mathrm{T}}$。
+4. **空间碰撞惩罚偏置（严格非正）**：
+   $s_k = -\mathrm{Softplus}\!\big(\mathrm{MLP}_{\mathrm{clash}}([\bar{\boldsymbol{h}}_k\,\|\,\boldsymbol{\xi}_k])\big) - \kappa_{\mathrm{phys}}\,\mathrm{Softplus}\!\left(\frac{d_{\mathrm{clash}} - d_{\min,k}}{\tau_{\mathrm{c}}}\right) \le 0$
+5. **可学习逆温度**：$\beta = \beta_{\min} + \mathrm{Softplus}(\tilde{\beta}) > 0$。
+6. **玻尔兹曼门控权重与有效双单位结合能**：
+   $w_k = \frac{\exp(-\beta E_k + s_k)}{\sum_{k'=1}^K \exp(-\beta E_{k'} + s_{k'})}$，$\hat{E}_{\mathrm{eff}}^{(\mathrm{OSDA})} = \sum_{k=1}^K w_k E_k$，$\hat{E}_{\mathrm{eff}}^{(\mathrm{Si})} = \frac{n_{\mathrm{OSDA}}}{N_{\mathrm{Si}}}\hat{E}_{\mathrm{eff}}^{(\mathrm{OSDA})}$。
+7. **联合优化损失**：
+   $\mathcal{L} = \mathcal{L}_{\mathrm{Huber}}^{(\mathrm{OSDA})} + \lambda_{\mathrm{Si}}\mathcal{L}_{\mathrm{Huber}}^{(\mathrm{Si})} + \lambda_{\mathrm{rank}}\mathcal{L}_{\mathrm{rank}}$。
+8. **数学不变性表述**：`$K=1$ 单构象恒等退化（$w_1 \equiv 1$）` 与 `$K>1$ 构象集合置换不变性`。
+
+### 五、图层顺序与语义分组（Group）规范
+1. **清晰图层栈**：`Background` → `Outer_Dashed_Frame & Panel_Backgrounds` → `Submodule_Boxes` → `Pore_Pose_Illustrations & Charts` → `Block_Arrows & Connectors` → `Text_Boxes & Math_Groups` → `Annotations`
+2. **标准 Group 树结构**：
+   - `Group_Outer_Container`
+   - `Group_PanelA_Stage1_And_PoseSampling`
+     - `Group_Equilibrium_Pretrain`
+     - `Group_Arrow1_RigidPerturb`
+     - `Group_Perturbed_Pose`
+     - `Group_Arrow2_ClashInjection`
+     - `Group_Unoptimized_Ensemble_S`
+   - `Group_InterStage_Transfer_Connectors`
+   - `Group_PanelB_Stage2_Boltzmann_Finetune`
+     - `Group_Shared_Backbone_SlowLR`
+     - `Group_DualBranch_ClashGate_FastLR`
+     - `Group_LearnableBeta_BoltzmannPool`
+     - `Group_JointLoss_Supervision`
+     - `Group_PhysicalMechanism_And_Invariance`
+3. **图形实现要求**：孔壁环框、碰撞警示圈、旋转弧线箭头、门控阶跃示意小图、玻尔兹曼权重迷你柱状图以及所有圆角实线/虚线框与宽箭头，**优先 100% 使用 PowerPoint 原生 Shape 绘制**（仅内部二维季铵阳离子分子骨架可用可编辑矢量 `SVG` 或原生圆球+线条组合），确保后期每一个节点和柱高均可自由调整。
+
+### 六、最终交付物清单
+完成后请同时给出：
+1. 可完全编辑的 `.pptx` 文件；
+2. 页面尺寸与导出 PDF 说明；
+3. 字体与角标字号规范表；
+4. Hex 配色核对表（确认文字 100% 仅为 `#000000` 与 `#FFFFFF`）；
+5. 完整 `Group` 层级结构；
+6. 哪些分子局部元素使用了 `SVG`；
+7. 哪些科学结构与公式使用了 PowerPoint 原生 `Shape` 与 `Text Box` 组合。
